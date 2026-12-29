@@ -291,7 +291,7 @@ template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> clas
 };
 #endif
 #ifdef SPLIT_CORE_VEC
-template <uint32_t M> class Soft {
+template <uint32_t M, uint32_t P = 0> class Soft {
     static constexpr uint32_t H = M / 2;
     TPipe pipe;
     TQue<QuePosition::VECIN, 1> in, extra;
@@ -301,8 +301,9 @@ template <uint32_t M> class Soft {
     GlobalTensor<half> scores, bias, probs;
 
   public:
-    __aicore__ inline void run(GM_ADDR b_, GM_ADDR s_, GM_ADDR p_, uint32_t b, uint32_t h, uint32_t n,
+    __aicore__ inline void run(GM_ADDR b_, GM_ADDR s_, GM_ADDR p_, uint32_t b, uint32_t h, uint32_t width,
                                uint32_t grid, float scale, uint32_t valid, uint32_t stages) {
+        const uint32_t n = P ? P : width;
         const uint32_t id = GetBlockIdx() / 2, lane = GetBlockIdx() % 2, num = H * n;
         bias.SetGlobalBuffer((__gm__ half*)b_, h * n * n);
         scores.SetGlobalBuffer((__gm__ half*)s_ + id * (stages * M * n + Gap), stages * M * n);
@@ -420,6 +421,12 @@ extern "C" __global__ __aicore__ void ff_bias_attention(GM_ADDR q, GM_ADDR k, GM
         ffbias::Soft<64>().run(a, t, p, b, h, n, grid, scale, valid, stages);
     else if (medium)
         ffbias::Soft<48>().run(a, t, p, b, h, n, grid, scale, valid, stages);
+    // Full-width 128-column strips allow the compiler to remove the
+    // tail masks in long, compute-heavy 32-channel attention.
+    else if (tiled && d == 32 && n == 896 && b >= 128)
+        ffbias::Soft<32, 896>().run(a, t, p, b, h, n, grid, scale, valid, stages);
+    else if (tiled && d == 32 && n == 1024 && b >= 128)
+        ffbias::Soft<32, 1024>().run(a, t, p, b, h, n, grid, scale, valid, stages);
     else
         ffbias::Soft<32>().run(a, t, p, b, h, n, grid, scale, valid, stages);
 #endif

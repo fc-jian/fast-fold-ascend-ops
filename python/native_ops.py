@@ -88,14 +88,17 @@ class Kernels:
         return packed.shape[0] * 128
 
     @staticmethod
-    def _gate_inputs(x, scale):
+    def _gate_inputs(x, scale, *, allow_float=False):
         if (
             x.ndim != 3
             or x.dtype not in (torch.bfloat16, torch.float16)
             or x.device.type != "npu"
             or x.device.index != torch.npu.current_device()
             or scale.device != x.device
-            or scale.dtype != x.dtype
+            or (
+                scale.dtype != x.dtype
+                and not (allow_float and scale.dtype == torch.float32)
+            )
             or scale.ndim != 3
             or not 0 < x.numel() < 2**32
             or x.shape[-1] % 16
@@ -108,8 +111,8 @@ class Kernels:
             )
         return x.shape
 
-    def _scale_inputs(self, value, scale, residual):
-        b, n, c = self._gate_inputs(value, scale)
+    def _scale_inputs(self, value, scale, residual, *, allow_float=False):
+        b, n, c = self._gate_inputs(value, scale, allow_float=allow_float)
         if (
             scale.shape != (1, n, c)
             or residual.shape != value.shape
@@ -124,8 +127,10 @@ class Kernels:
         return b, n, c
 
     def scale_add_norm(self, value, scale, residual, params, eps=1e-5):
-        """Fuse scale_add and adaptive, returning (residual update, normalized update)."""
-        b, n, c = self._scale_inputs(value, scale, residual)
+        """Update and normalize. FP32 scales preserve the full product with FP32 residuals."""
+        b, n, c = self._scale_inputs(
+            value, scale, residual, allow_float=residual.dtype == torch.float32
+        )
         if (
             c not in (128, 768)
             or value.numel() >= 2**31
@@ -144,6 +149,8 @@ class Kernels:
         flags = int(residual.dtype == value.dtype) | (
             int(value.dtype == torch.float16) << 1
         )
+        if scale.dtype == torch.float32:
+            flags |= 4
         self.lib.ff_scale_add_norm_launch(
             torch.npu.current_stream().npu_stream,
             value.data_ptr(),
@@ -516,7 +523,9 @@ class Kernels:
                 "Ordered projections require K and band_rows to be multiples of 128"
             )
 
-    def project_residual(self, value, gate, packed, residual, *, band_rows=0):
+    def project_residual(
+        self, value, gate, packed, residual, *, band_rows=0, row_tiles=True
+    ):
         """Return residual + (value @ Wv.T) * sigmoid(gate @ Wg.T) with BF16 rounding."""
         self._bf16(value, gate, residual)
         if (
@@ -537,6 +546,8 @@ class Kernels:
         ring = value.new_empty((self.cube_grid, 3, 128, 256))
         y = torch.empty_like(residual)
         self._check_order(k, band_rows)
+        if type(row_tiles) is not bool:
+            raise ValueError("row_tiles must be a bool")
         self.lib.ff_project_residual_launch(
             torch.npu.current_stream().npu_stream,
             value.data_ptr(),
@@ -550,8 +561,73 @@ class Kernels:
             h,
             self.cube_grid,
             band_rows,
+            int(row_tiles),
         )
         return y
+
+    def project_residual_norm(
+        self, value, gate, packed, residual, gamma, beta, eps=1e-5, *, projection=None
+    ):
+        """Gate two linear maps, add the residual and normalize the BF16 sum.
+
+        Return (sum, normalized). A [16,C] projection adds a third return
+        value containing the narrow linear map of the normalized tensor.
+        """
+        if value.ndim < 2 or gate.shape != value.shape or residual.shape != value.shape:
+            raise ValueError("Expected matching [...,C] inputs and residual")
+        c = value.shape[-1]
+        if (
+            c not in (256, 320)
+            or value.numel() // c > 2**20
+            or gamma.shape != (c,)
+            or beta.shape != (c,)
+        ):
+            raise ValueError(
+                "Expected 256 or 320 channels, affine vectors and up to 2^20 rows"
+            )
+        if (
+            not isinstance(eps, (int, float))
+            or not 0 < eps < 1
+            or (projection is not None and projection.shape != (16, c))
+        ):
+            raise ValueError("Expected eps in (0,1) and an optional [16,C] projection")
+        tensors = (value, gate, packed, residual, gamma, beta)
+        if projection is not None:
+            tensors += (projection,)
+        self._bf16(*tensors)
+        if (
+            any(t.data_ptr() % 32 for t in tensors)
+            or self._dual(value, packed) != (c + 127) // 128 * 128
+        ):
+            raise ValueError(
+                "Expected 32-byte alignment and packed dual weights for this width"
+            )
+        n = value.numel() // c
+        scratch = value.new_empty((self.cube_grid, 3, 2, 48, c))
+        y, z = torch.empty_like(value), torch.empty_like(value)
+        narrow = (
+            value.new_empty((*value.shape[:-1], 16)) if projection is not None else None
+        )
+        self.lib.ff_project_residual_norm_launch(
+            torch.npu.current_stream().npu_stream,
+            value.data_ptr(),
+            gate.data_ptr(),
+            packed.data_ptr(),
+            scratch.data_ptr(),
+            residual.data_ptr(),
+            y.data_ptr(),
+            gamma.data_ptr(),
+            beta.data_ptr(),
+            z.data_ptr(),
+            projection.data_ptr() if projection is not None else 0,
+            narrow.data_ptr() if narrow is not None else 0,
+            n,
+            c,
+            self.cube_grid,
+            eps,
+            int(projection is not None),
+        )
+        return (y, z, narrow) if narrow is not None else (y, z)
 
     def project_split(
         self, x, weight, bias, *, fp16_group=None, head_dim=None, padded=None

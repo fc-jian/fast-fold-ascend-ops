@@ -38,7 +38,7 @@ class NativeRelease(unittest.TestCase):
         self.assertIn(f"#define FF_ABI_VERSION {ff_abi.ABI_VERSION}u", header)
         self.assertEqual(arguments(header), ff_abi.SIGNATURES)
         self.assertEqual(arguments(cpp), ff_abi.SIGNATURES)
-        entries = re.findall(r"__global__ __aicore__ void (\w+)\(", cpp)
+        entries = re.findall(r"__global__ __aicore__ void\s+(\w+)\(", cpp)
         expected = ["ff_" + name for name in ff_abi.SIGNATURES]
         self.assertCountEqual(entries, expected)
         guide = re.findall(r"^\| `(ff_\w+)` \|", read("docs/operators.md"), re.M)

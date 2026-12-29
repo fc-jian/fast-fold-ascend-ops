@@ -485,6 +485,24 @@ def main():
                     exact=True,
                 )
 
+            base = torch.randn(value.shape, device=value.device)
+            wide = torch.randn(scale.shape, device=value.device)
+            result, normalized = kernels.scale_add_norm(value, wide, base, params)
+            expected = base + value.float() * wide
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            check(
+                "scale_add_norm",
+                normalized,
+                kernels.adaptive(expected, params).cpu(),
+                exact=True,
+            )
+            try:
+                kernels.scale_add_norm(value, wide, value, params)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("FP32 scales require an FP32 residual")
+
     for n, k, h, g in (
         (1, 64, 128, 33),
         (217, 320, 384, 7),
@@ -763,6 +781,19 @@ def main():
             torch.testing.assert_close(y, single, rtol=0, atol=0)
             print("ff_bias_attention", dt, layout, length, padded, d, rel, flush=True)
 
+    # Large batches select the two fixed-width softmax schedules.
+    for length, padded in ((825, 896), (911, 1024)):
+        q, k, v = (
+            torch.randn((128, 1, length, 32), dtype=dt, device="npu")
+            for dt in (torch.bfloat16, torch.bfloat16, torch.float16)
+        )
+        bias = torch.randn((1, 1, padded, padded), dtype=torch.float16, device="npu")
+        bias[:, :, :, length:] = -10000.0
+        base = kernels.bias_attention(q, k, v, bias, tiled=False)
+        torch.testing.assert_close(
+            kernels.bias_attention(q, k, v, bias), base, rtol=0, atol=0
+        )
+
     # Exercise the five output groups with a partial final scheduling span.
     x = torch.randn((512, 513, 320), dtype=torch.bfloat16, device="npu")
     w = sample(1280, 320).npu()
@@ -787,6 +818,65 @@ def main():
             )
         else:
             torch.testing.assert_close(v, full[i], rtol=0, atol=0)
+
+    # Compare the stored sum, its normalization and the optional narrow
+    # projection at each rounding point, including empty lanes and partial
+    # last groups of Cube cores. Large cases cross the row schedule threshold.
+    for c in (256, 320):
+        for n in (1, 23, 24, 25, 47, 48, 49, 1153, 3457, 65537, 131073):
+            x, other, r = (
+                torch.randn((1, n, c), device="npu", dtype=torch.bfloat16)
+                for _ in range(3)
+            )
+            gamma, beta = (sample(c).npu() for _ in range(2))
+            matrix = kernels.pack_dual(sample(2 * c, c).npu() * c**-0.5, pad=True)
+            pw = sample(16, c).npu() * c**-0.5
+            eps = 1e-5 if n % 2 else 1e-3
+            skip = kernels.project_residual(x, other, matrix, r, row_tiles=False)
+            torch.testing.assert_close(
+                kernels.project_residual(x, other, matrix, r), skip, atol=0, rtol=0
+            )
+            normalized, narrow = kernels.norm_project(skip, gamma, beta, pw, eps)
+            for head in (None, pw):
+                out = kernels.project_residual_norm(
+                    x, other, matrix, r, gamma, beta, eps, projection=head
+                )
+                expected = (
+                    (skip, normalized) if head is None else (skip, normalized, narrow)
+                )
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
+            check("project_residual_norm", out[-1], narrow.cpu(), exact=True)
+            if n == 1:
+                for bad in (
+                    dict(projection=pw[:8]),
+                    dict(eps=float("nan")),
+                    dict(eps=0.0),
+                ):
+                    try:
+                        kernels.project_residual_norm(
+                            x, other, matrix, r, gamma, beta, **bad
+                        )
+                    except ValueError:
+                        continue
+                    raise AssertionError(
+                        "Accepted invalid residual normalization arguments"
+                    )
+            del x, other, r, matrix, skip, normalized, narrow, out, expected
+
+    for n in (1, 63, 64, 65, 1153, 131073):
+        c = 448
+        value, gate_input, res = (
+            torch.randn((n, c), device="npu", dtype=torch.bfloat16) for _ in range(3)
+        )
+        matrix = kernels.pack_dual(sample(2 * c, c).npu() * c**-0.5, pad=True)
+        args = value, gate_input, matrix, res
+        torch.testing.assert_close(
+            kernels.project_residual(*args),
+            kernels.project_residual(*args, row_tiles=False),
+            atol=0,
+            rtol=0,
+        )
+        del args, value, gate_input, matrix, res
 
     if seen != set(SIGNATURES):
         raise AssertionError("Native kernel coverage changed")

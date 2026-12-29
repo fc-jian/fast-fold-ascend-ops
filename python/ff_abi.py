@@ -3,7 +3,7 @@
 from ctypes import CDLL, c_float, c_uint32, c_void_p
 from pathlib import Path
 
-ABI_VERSION = 21
+ABI_VERSION = 22
 LIBRARY = "libffpair.so"
 
 # Each signature starts with the current stream, followed by device pointers,
@@ -20,7 +20,8 @@ SIGNATURES = {
     "project_gate": (P, P, P, P, P, U, U, U, U, U, U),
     "batch_dot": (P, P, P, P, U, U, U, U, U, U),
     "project_swiglu": (P, P, P, P, P, U, U, U, U, U),
-    "project_residual": (P, P, P, P, P, P, P, U, U, U, U, U),
+    "project_residual": (P, P, P, P, P, P, P, U, U, U, U, U, U),
+    "project_residual_norm": (P, P, P, P, P, P, P, P, P, P, P, P, U, U, U, F, U),
     "gate_project_add": (P, P, P, P, P, P, P, U, U, U, U, U, U, U, U),
     "project_split": (P, P, P, P, P, U, U, U, U, U, U, U, U, U, U),
     "project_heads": (P, P, P, P, U, U, U, U, U, U),

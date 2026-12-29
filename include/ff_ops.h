@@ -9,8 +9,10 @@
 extern "C" {
 #endif
 
-#define FF_ABI_VERSION 21u
+#define FF_ABI_VERSION 22u
 uint32_t ff_abi_version(void);
+// mode bits indicate narrow residual (1), FP16 operands (2), FP32 scale (4).
+// The wide scale requires an FP32 residual and uses an FP32 product.
 void ff_scale_add_norm_launch(void* stream, void* v, void* w, void* x, void* gb, void* res, void* y,
                               uint32_t b, uint32_t n, uint32_t c, float eps, uint32_t mode,
                               uint32_t grid);
@@ -35,7 +37,11 @@ void ff_project_gate_launch(void* stream, void* x, void* w, void* t, void* y, ui
 void ff_project_swiglu_launch(void* stream, void* x, void* w, void* t, void* y, uint32_t n, uint32_t k,
                               uint32_t h, uint32_t mode, uint32_t grid);
 void ff_project_residual_launch(void* stream, void* a, void* b, void* w, void* t, void* r, void* y,
-                                uint32_t n, uint32_t k, uint32_t h, uint32_t grid, uint32_t pitch);
+                                uint32_t n, uint32_t k, uint32_t h, uint32_t grid, uint32_t pitch,
+                                uint32_t row_tiles);
+void ff_project_residual_norm_launch(void* stream, void* a, void* b, void* w, void* t, void* r, void* y,
+                                     void* g, void* offset, void* z, void* pw, void* pv, uint32_t n,
+                                     uint32_t k, uint32_t grid, float eps, uint32_t project);
 void ff_gate_project_add_launch(void* stream, void* a, void* g, void* w, void* r, void* t, void* y,
                                 uint32_t batch, uint32_t s, uint32_t p, uint32_t k, uint32_t h,
                                 uint32_t grid, uint32_t mode, uint32_t pitch);

@@ -1,6 +1,7 @@
 // Shared scale and shift across the batch. Preserve FP32 statistics for both narrow types.
 namespace {
-template <class Narrow, int C, bool Update = false, int Rows = 6144 / C> class AdaptiveNorm {
+template <class Narrow, int C, bool Update = false, int Rows = 6144 / C, bool FloatScale = false>
+class AdaptiveNorm {
     static constexpr int R = Rows;
     static constexpr int Tiles = (Rows + 7) / 8 * 8;
     static constexpr int S = R * C;
@@ -10,7 +11,7 @@ template <class Narrow, int C, bool Update = false, int Rows = 6144 / C> class A
     TBuf<QuePosition::VECCALC> temp;
     GlobalTensor<float> src;
     GlobalTensor<Narrow> bfSrc, param, dst, add, scale, nout;
-    GlobalTensor<float> fout;
+    GlobalTensor<float> fout, wide;
     float inv;
 
     __aicore__ inline void mean(const LocalTensor<float>& value, const LocalTensor<float>& part,
@@ -40,13 +41,20 @@ template <class Narrow, int C, bool Update = false, int Rows = 6144 / C> class A
         dst.SetGlobalBuffer((__gm__ Narrow*)y, batch * n * c);
         if constexpr (Update) {
             add.SetGlobalBuffer((__gm__ Narrow*)v0, batch * n * c);
-            scale.SetGlobalBuffer((__gm__ Narrow*)w0, n * c);
+            if constexpr (FloatScale)
+                wide.SetGlobalBuffer((__gm__ float*)w0, n * c);
+            else
+                scale.SetGlobalBuffer((__gm__ Narrow*)w0, n * c);
             if (bf)
                 nout.SetGlobalBuffer((__gm__ Narrow*)newx, batch * n * c);
             else
                 fout.SetGlobalBuffer((__gm__ float*)newx, batch * n * c);
         }
-        pipe.InitBuffer(in, BUFFERS, (Update ? 3 * S : 2 * S + S / 2) * sizeof(float));
+        pipe.InitBuffer(in, BUFFERS,
+                        (FloatScale ? 7 * S / 2
+                         : Update   ? 3 * S
+                                    : 2 * S + S / 2) *
+                            sizeof(float));
         pipe.InitBuffer(out, BUFFERS, (Update ? 3 * S : S) * sizeof(Narrow));
         pipe.InitBuffer(temp, (S + S / 8 + Tiles + 8 * Tiles) * sizeof(float));
         auto v = temp.Get<float>();
@@ -73,7 +81,10 @@ template <class Narrow, int C, bool Update = false, int Rows = 6144 / C> class A
                     DataCopy(a, src[offset], count);
                 auto delta = a[2 * S].ReinterpretCast<Narrow>();
                 DataCopy(delta, add[offset], count);
-                DataCopy(delta[S], scale[i * c], count);
+                if constexpr (FloatScale)
+                    DataCopy(a[5 * S / 2], wide[i * c], count);
+                else
+                    DataCopy(delta[S], scale[i * c], count);
             } else if (bf)
                 DataCopy(a[2 * S].ReinterpretCast<Narrow>(), bfSrc[offset], count);
             else
@@ -84,20 +95,26 @@ template <class Narrow, int C, bool Update = false, int Rows = 6144 / C> class A
             in.EnQue(a);
             auto u = in.DeQue<float>();
             auto data = u[S].ReinterpretCast<Narrow>();
-            // Round the product before the addition, then normalize exactly the value stored in res.
+            // Preserve the product dtype. A float scale promotes the multiplication
+            // to FP32. Only narrow products round before the residual addition.
             auto z = out.AllocTensor<Narrow>();
             if constexpr (Update) {
                 auto delta = u[2 * S].ReinterpretCast<Narrow>();
                 auto tmp = z.template ReinterpretCast<float>();
-                if constexpr (IsSameType<Narrow, half>::value) {
-                    Mul(delta, delta, delta[S], count);
-                } else {
+                if constexpr (FloatScale) {
                     Cast(v, delta, RoundMode::CAST_NONE, count);
-                    Cast(tmp, delta[S], RoundMode::CAST_NONE, count);
-                    Mul(v, v, tmp, count);
-                    Cast(delta, v, RoundMode::CAST_RINT, count);
+                    Mul(v, v, u[5 * S / 2], count);
+                } else {
+                    if constexpr (IsSameType<Narrow, half>::value) {
+                        Mul(delta, delta, delta[S], count);
+                    } else {
+                        Cast(v, delta, RoundMode::CAST_NONE, count);
+                        Cast(tmp, delta[S], RoundMode::CAST_NONE, count);
+                        Mul(v, v, tmp, count);
+                        Cast(delta, v, RoundMode::CAST_RINT, count);
+                    }
+                    Cast(v, delta, RoundMode::CAST_NONE, count);
                 }
-                Cast(v, delta, RoundMode::CAST_NONE, count);
                 if (bf) {
                     Cast(tmp, u.ReinterpretCast<Narrow>(), RoundMode::CAST_NONE, count);
                     Add(u, v, tmp, count);
@@ -188,12 +205,24 @@ extern "C" __global__ __aicore__ void ff_scale_add_norm(GM_ADDR v, GM_ADDR w, GM
                                                         uint32_t c, float eps, float inv, uint32_t mode) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if (c == 768) {
-        if (mode & 2)
+        if (mode & 4) {
+            if (mode & 2)
+                AdaptiveNorm<half, 768, true, 5, true>().run(x, gb, y, b, n, eps, inv, 0, v, w, res);
+            else
+                AdaptiveNorm<bfloat16_t, 768, true, 5, true>().run(x, gb, y, b, n, eps, inv, 0, v, w,
+                                                                   res);
+        } else if (mode & 2)
             AdaptiveNorm<half, 768, true, 6>().run(x, gb, y, b, n, eps, inv, mode & 1, v, w, res);
         else
             AdaptiveNorm<bfloat16_t, 768, true, 6>().run(x, gb, y, b, n, eps, inv, mode & 1, v, w, res);
     } else if (c == 128) {
-        if (mode & 2)
+        if (mode & 4) {
+            if (mode & 2)
+                AdaptiveNorm<half, 128, true, 32, true>().run(x, gb, y, b, n, eps, inv, 0, v, w, res);
+            else
+                AdaptiveNorm<bfloat16_t, 128, true, 32, true>().run(x, gb, y, b, n, eps, inv, 0, v, w,
+                                                                    res);
+        } else if (mode & 2)
             AdaptiveNorm<half, 128, true, 32>().run(x, gb, y, b, n, eps, inv, mode & 1, v, w, res);
         else
             AdaptiveNorm<bfloat16_t, 128, true, 32>().run(x, gb, y, b, n, eps, inv, mode & 1, v, w, res);
