@@ -42,7 +42,10 @@ struct Schedule {
 #ifdef SPLIT_CORE_CUBE
 // With 48-wide heads, a full K or V no longer fits L0B above 682 keys.
 // Split the key axis, keep both partial products in FP32 and stream Q.
-template <uint32_t M, uint32_t D, bool Split = false> class Dot {
+template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> class Dot {
+    // Split also partitions PV along K. Stripes partitions only the output
+    // columns of QK. Two separate stores preserve the softmax row order.
+    static constexpr uint32_t ScoreTiles = Stripes ? 2 : (Split ? 2 : 1);
     static constexpr uint32_t Chunks = Split ? 2 : 1;
     TPipe pipe;
     TQue<QuePosition::A1, 1> q1;
@@ -50,13 +53,13 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
     TQue<QuePosition::A1, 1> prob;
     TQue<QuePosition::A2, 1> a;
     TQue<QuePosition::B2, 1> w;
-    TQue<QuePosition::CO1, 1> c;
+    TQue<QuePosition::CO1, 1> c, result;
     // Use the same queues for 16-bit DMA. Interpret the operands according
     // to the requested type only at the matrix products and output store.
     GlobalTensor<BF> q, k, v, soft, out;
     GlobalTensor<half> score, halfOut;
     uint32_t heads, length, rowStep, n;
-    bool interleaved, fp16;
+    bool interleaved, fp16, separate;
 
     __aicore__ inline uint32_t offset(uint32_t bh) const {
         return interleaved ? ((bh / heads) * length * heads + bh % heads) * D : bh * length * D;
@@ -110,12 +113,13 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
     }
 
     __aicore__ inline void values(LocalTensor<BF> uv, uint32_t bh, uint32_t row, uint32_t off) {
+        auto& accum = separate ? result : c;
         auto r = prob.AllocTensor<BF>();
         CrossCoreWaitFlag(Computed);
         DataCopy(r, soft[off], Nd2NzParams{1, M, (uint16_t)n, 0, (uint16_t)n, M, 1, 0});
         prob.EnQue(r);
         auto R = prob.DeQue<BF>();
-        auto d = c.AllocTensor<float>();
+        auto d = accum.AllocTensor<float>();
         const uint32_t depth = n / Chunks;
 #pragma unroll
         for (uint32_t part = 0; part < Chunks; part++) {
@@ -136,8 +140,8 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
             multiply(d, depth, D, true, part == 0);
         }
         prob.FreeTensor(R);
-        c.EnQue(d);
-        auto z = c.DeQue<float>();
+        accum.EnQue(d);
+        auto z = accum.DeQue<float>();
         // The final tile can be completely outside the requested output.
         if (row < length) {
             const uint32_t count = length - row < M ? length - row : M;
@@ -151,6 +155,15 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
                 Fixpipe<BF, float, CFG_ROW_MAJOR>(out[dest], z, cfg);
             }
         }
+        accum.FreeTensor(z);
+    }
+
+    __aicore__ inline void write_scores(LocalTensor<float> d, uint32_t off, uint32_t width) {
+        c.EnQue(d);
+        auto z = c.DeQue<float>();
+        FixpipeParamsV220 cfg{(uint16_t)width, M, M, n, false};
+        cfg.quantPre = QuantMode_t::F322F16;
+        Fixpipe<half, float, CFG_ROW_MAJOR>(score[off], z, cfg);
         c.FreeTensor(z);
     }
 
@@ -166,10 +179,14 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
             X = q1.DeQue<BF>();
         }
         const uint32_t first = Split ? 0 : row, stride = Split ? M : n;
-        auto d = c.AllocTensor<float>();
-        const uint32_t width = n / Chunks;
+        LocalTensor<float> d;
+        if constexpr (!Stripes)
+            d = c.AllocTensor<float>();
+        const uint32_t width = n / ScoreTiles;
 #pragma unroll
-        for (uint32_t part = 0; part < Chunks; part++) {
+        for (uint32_t part = 0; part < ScoreTiles; part++) {
+            if constexpr (Stripes)
+                d = c.AllocTensor<float>();
             const uint32_t begin = part * width;
             auto A = a.AllocTensor<BF>();
             auto W = w.AllocTensor<BF>();
@@ -177,7 +194,7 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
             for (uint32_t j = 0; j < M; j += 16)
                 LoadData(A[j * D], X[(first + j) * 16],
                          LoadData2DParams{0, D / 16, (uint16_t)(stride / 16), 0, 0, false, 0});
-            if constexpr (Split) {
+            if constexpr (ScoreTiles == 2) {
 #pragma unroll
                 for (uint32_t col = 0; col < D; col += 16)
                     LoadData(W[col * width], U[n * col + begin * 16],
@@ -187,24 +204,22 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
             }
             a.EnQue(A);
             w.EnQue(W);
-            multiply(d[M * begin], D, width, fp16, true);
+            multiply(d[Stripes ? 0 : M * begin], D, width, fp16, true);
+            if constexpr (Stripes)
+                write_scores(d, off + begin, width);
         }
         if constexpr (Split)
             q1.FreeTensor(X);
-        c.EnQue(d);
-        auto z = c.DeQue<float>();
-        FixpipeParamsV220 cfg{(uint16_t)n, M, M, n, false};
-        cfg.quantPre = QuantMode_t::F322F16;
-        Fixpipe<half, float, CFG_ROW_MAJOR>(score[off], z, cfg);
+        if constexpr (!Stripes)
+            write_scores(d, off, n);
         CrossCoreSetFlag<2, PIPE_FIX>(Ready);
-        c.FreeTensor(z);
     }
 
   public:
     __aicore__ inline void run(GM_ADDR q_, GM_ADDR k_, GM_ADDR v_, GM_ADDR s_, GM_ADDR p_, GM_ADDR out_,
                                uint32_t b, uint32_t h, uint32_t padded, uint32_t grid, uint32_t valid,
                                uint32_t mode) {
-        const uint32_t stages = 3 + (mode >> 2);
+        const uint32_t stages = 3 + ((mode >> 2) & 3);
         n = padded;
         heads = h;
         length = valid;
@@ -226,7 +241,12 @@ template <uint32_t M, uint32_t D, bool Split = false> class Dot {
         pipe.InitBuffer(prob, 1, 2 * tmp);
         pipe.InitBuffer(a, Chunks, 2 * tmp / Chunks);
         pipe.InitBuffer(w, 1, 2 * span / Chunks);
-        pipe.InitBuffer(c, 1, 4 * tmp);
+        // L0C holds 32,768 floats. Let the value product run while Fixpipe
+        // drains scores when both fit, or alternate two half-width slots.
+        separate = !Stripes && (mode & 16) && M * (n + D) <= 32768;
+        pipe.InitBuffer(c, Stripes ? 2 : 1, Stripes ? 2 * tmp : 4 * tmp);
+        if (separate)
+            pipe.InitBuffer(result, 1, 4 * M * D);
         Schedule schedule;
         schedule.init(b * h, grid, query_tiles<M>(valid, stages));
         load(id);
@@ -291,11 +311,14 @@ template <uint32_t M> class Soft {
         pipe.InitBuffer(in, 2, num * 2);
         pipe.InitBuffer(extra, nbuf, num * 2);
         pipe.InitBuffer(out, 2, num * 2);
-        pipe.InitBuffer(aux, 2 * (H * 128 + H * 19));
+        // With 24 rows, a second contiguous vector of 24 halves would
+        // start at a 16-byte offset. Align both scalar arrays to 32 bytes.
+        constexpr uint32_t Span = (H + 15) / 16 * 16;
+        pipe.InitBuffer(aux, 2 * (H * (128 + 16) + 2 * Span));
         auto part = aux.Get<half>();
         auto scalar = part[H * 128];
-        auto ones = scalar[H];
-        auto expanded = ones[H];
+        auto ones = scalar[Span];
+        auto expanded = ones[Span];
         const uint8_t stride = n / 16;
         BinaryRepeatParams row{1, 1, 0, stride, stride, 1};
         Duplicate(ones, (half)1.0f, H);
@@ -364,25 +387,41 @@ extern "C" __global__ __aicore__ void ff_bias_attention(GM_ADDR q, GM_ADDR k, GM
                                                         float scale, uint32_t valid, uint32_t d,
                                                         uint32_t mode) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    const bool tiled = mode & 16;
+    // An incomplete final query tile must still fit in padded Q and bias.
+    const bool medium = tiled && n > 512 && n <= 640 && valid <= n / 48 * 48;
 #ifdef SPLIT_CORE_CUBE
     if (d == 32) {
         if (n <= 512)
             ffbias::Dot<64, 32>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
+        else if (medium)
+            ffbias::Dot<48, 32>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
+        else if (tiled && n == 768)
+            ffbias::Dot<32, 32, false, true>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
         else
             ffbias::Dot<32, 32>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
     } else {
-        if (n <= 512)
+        if (n == 512 && tiled)
+            ffbias::Dot<64, 48, false, true>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
+        else if (n <= 512)
             ffbias::Dot<64, 48>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
+        else if (medium)
+            ffbias::Dot<48, 48>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
         else if (n <= 640)
             ffbias::Dot<32, 48>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
+        else if (tiled && n == 1024)
+            ffbias::Dot<32, 48, true, true>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
         else
             ffbias::Dot<32, 48, true>().run(q, k, v, t, p, y, b, h, n, grid, valid, mode);
     }
 #elif defined(SPLIT_CORE_VEC)
+    const uint32_t stages = 3 + ((mode >> 2) & 3);
     if (n <= 512)
-        ffbias::Soft<64>().run(a, t, p, b, h, n, grid, scale, valid, 3 + (mode >> 2));
+        ffbias::Soft<64>().run(a, t, p, b, h, n, grid, scale, valid, stages);
+    else if (medium)
+        ffbias::Soft<48>().run(a, t, p, b, h, n, grid, scale, valid, stages);
     else
-        ffbias::Soft<32>().run(a, t, p, b, h, n, grid, scale, valid, 3 + (mode >> 2));
+        ffbias::Soft<32>().run(a, t, p, b, h, n, grid, scale, valid, stages);
 #endif
 }
 extern "C" void ff_bias_attention_launch(void* stream, void* q, void* k, void* v, void* a, void* t,

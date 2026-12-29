@@ -22,7 +22,7 @@ The [operator contracts](docs/operators.md) cover layouts, data types, workspace
 
 ## Build
 
-ABI version **20**. Tested on Linux ARM64 with CANN 9.0.1 and Ascend910_9382. The build targets `dav-2201`. Run from the repository root.
+ABI version **21**. Tested on Linux ARM64 with CANN 9.0.1 and Ascend910_9382. The build targets `dav-2201`. Run from the repository root.
 
 ```bash
 source /usr/local/Ascend/cann-9.0.1/set_env.sh
@@ -60,11 +60,12 @@ python3 -B tests/check_native.py             # NPU, numerical comparisons
 python3 -B benchmark/latency.py --length 257
 python3 -B benchmark/fusion.py --repeats 5
 python3 -B benchmark/attention.py --repeats 5
+python3 -B benchmark/tiling.py --repeats 5
 ```
 
 The [latency benchmark](benchmark/latency.py) uses synthetic BF16 tensors on device. It reports median microseconds per call across nine groups of 25 launches after ten warm-ups. Each group ends with a stream synchronization. Results include Python dispatch and output allocation.
 
-[Projection comparisons](benchmark/fusion.py) use dense tensors at four lengths and three widths. Each pair uses the same inputs and weights. The script checks the relative output error before timing the separate and fused calls. [Attention comparisons](benchmark/attention.py) use the CANN fused attention API as the reference. The 32-channel test times independent launches. The 48-channel test times graph replays. It excludes bias preparation, graph capture and host transfers. These are synthetic kernel measurements. End-to-end results belong to the inference project.
+[Projection comparisons](benchmark/fusion.py) use dense tensors at four lengths and three widths. Each pair uses the same inputs and weights. The script checks the relative output error before timing the separate and fused calls. [Attention comparisons](benchmark/attention.py) use the CANN fused attention API as the reference. The 32-channel test times independent launches. The 48-channel test times graph replays. It excludes bias preparation, graph capture and host transfers. The [tiling benchmark](benchmark/tiling.py) compares each schedule against the same kernel with grouped scheduling or shape-dependent tiling disabled. It checks every output for exact equality and includes shapes that retain the default schedule. These are synthetic kernel measurements. End-to-end results belong to the inference project.
 
 ## License
 

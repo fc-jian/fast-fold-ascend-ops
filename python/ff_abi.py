@@ -3,11 +3,11 @@
 from ctypes import CDLL, c_float, c_uint32, c_void_p
 from pathlib import Path
 
-ABI_VERSION = 20
+ABI_VERSION = 21
 LIBRARY = "libffpair.so"
 
 # Each signature starts with the current stream, followed by device pointers,
-# then uint32 or float scalars. The final uint32 is the launch grid size.
+# then uint32 or float scalars. See ff_ops.h for each grid argument.
 P, U, F = c_void_p, c_uint32, c_float
 SIGNATURES = {
     "scale_add_norm": (P, P, P, P, P, P, P, U, U, U, F, U, U),
@@ -29,7 +29,7 @@ SIGNATURES = {
     "gate": (P, P, P, P, U, U, U),
     "gate_trim": (P, P, P, P, U, U, U, U, U),
     "gate_transpose": (P, P, P, U, U, U, U),
-    "crop_norm": (P, P, P, P, P, U, U, U, F, U, U),
+    "crop_norm": (P, P, P, P, P, U, U, U, F, U, U, U),
     "crop": (P, P, P, U, U, U, U),
     "norm_project": (P, P, P, P, P, P, P, U, U, U, F, U, U),
     "pair_norm": (P, P, P, P, P, U, U, F, U, U),

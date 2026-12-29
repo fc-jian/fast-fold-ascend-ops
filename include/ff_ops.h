@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define FF_ABI_VERSION 20u
+#define FF_ABI_VERSION 21u
 uint32_t ff_abi_version(void);
 void ff_scale_add_norm_launch(void* stream, void* v, void* w, void* x, void* gb, void* res, void* y,
                               uint32_t b, uint32_t n, uint32_t c, float eps, uint32_t mode,
@@ -42,11 +42,14 @@ void ff_gate_project_add_launch(void* stream, void* a, void* g, void* w, void* r
 void ff_project_split_launch(void* stream, void* x, void* w, void* b, void* y, uint32_t n, uint32_t k,
                              uint32_t h, uint32_t g, uint32_t grid, uint32_t fp16, uint32_t fp16Group,
                              uint32_t length, uint32_t padded, uint32_t dim);
+// mode bit 0 stores V as FP16. Bit 1 enables L2-aware row scheduling.
 void ff_project_heads_launch(void* stream, void* x, void* w, void* y, uint32_t b, uint32_t n, uint32_t k,
-                             uint32_t h, uint32_t grid, uint32_t value_fp16);
-// mode = BSND | (FP16_QK << 1) | ((stages - 3) << 2). Use 3 to 5 stages.
+                             uint32_t h, uint32_t grid, uint32_t mode);
+// mode = BSND | (FP16_QK << 1) | ((stages - 3) << 2) | (tiled << 4).
 // t, p each have grid * (stages * rows * n + 256) half elements.
-// rows = n <= 512 ? 64 : 32. Require (stages + 1) * rows <= n.
+// rows = 64 for n <= 512. Otherwise use 48 if tiled && n <= 640
+// && valid <= n / 48 * 48, or 32 elsewhere (integer division).
+// Require 3 <= stages <= 5 and (stages + 1) * rows <= n.
 void ff_bias_attention_launch(void* stream, void* q, void* k, void* v, void* a, void* t, void* p, void* y,
                               uint32_t b, uint32_t h, uint32_t n, uint32_t grid, float scale,
                               uint32_t valid, uint32_t d, uint32_t mode);
@@ -58,8 +61,9 @@ void ff_gate_trim_launch(void* stream, void* x, void* g, void* y, uint32_t size,
                          uint32_t stride, uint32_t rounded, uint32_t grid);
 void ff_gate_transpose_launch(void* stream, void* x, void* y, uint32_t n, uint32_t c, uint32_t p,
                               uint32_t grid);
+// grouped selects contiguous scheduling and wider transposes where supported.
 void ff_crop_norm_launch(void* stream, void* x, void* g, void* b, void* y, uint32_t n, uint32_t p,
-                         uint32_t c, float eps, uint32_t grid, uint32_t plane);
+                         uint32_t c, float eps, uint32_t grid, uint32_t plane, uint32_t grouped);
 void ff_crop_launch(void* stream, void* x, void* y, uint32_t n, uint32_t c, uint32_t p, uint32_t grid);
 // Store Y = LN(X) and Z = Y @ W.T. Each uses the original row count n.
 // X, Y [n,k], W [h,k], Z [n,h]. 1-4 groups of 16 columns. All are BF16.

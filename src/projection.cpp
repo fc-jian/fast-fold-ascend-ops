@@ -434,12 +434,16 @@ extern "C" __global__ __aicore__ void ff_project_swiglu(GM_ADDR x, GM_ADDR w, GM
 }
 extern "C" __global__ __aicore__ void ff_project_heads(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t b,
                                                        uint32_t n, uint32_t k, uint32_t h, uint32_t grid,
-                                                       uint32_t value_fp16) {
+                                                       uint32_t mode) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
 #ifdef SPLIT_CORE_CUBE
-    if (k <= 256 || (k == 320 && n < 512)) {
+    // Five output groups do not divide the 24 Cube cores evenly. Process
+    // short spans together so multiple groups share the same rows in L2.
+    const uint32_t value_fp16 = mode & 1;
+    const uint32_t strip = (mode & 2) && k == 320 && h == 320 && b * n >= 262144 ? 48 : 0;
+    if (k <= 256 || (k == 320 && n < 512) || strip) {
         ffproj::Producer<64, true> op;
-        op.run(x, w, y, b, n, k, 4 * h / ffproj::N, grid, 0, value_fp16);
+        op.run(x, w, y, b, n, k, 4 * h / ffproj::N, grid, strip, value_fp16);
     } else {
         ffproj::Producer<128, true> op;
         op.run(x, w, y, b, n, k, 4 * h / ffproj::N, grid, 0, value_fp16);
@@ -477,9 +481,9 @@ extern "C" void ff_project_swiglu_launch(void* stream, void* x, void* w, void* t
                                                  h, mode, grid);
 }
 extern "C" void ff_project_heads_launch(void* stream, void* x, void* w, void* y, uint32_t b, uint32_t n,
-                                        uint32_t k, uint32_t h, uint32_t grid, uint32_t value_fp16) {
+                                        uint32_t k, uint32_t h, uint32_t grid, uint32_t mode) {
     ff_project_heads<<<grid, nullptr, stream>>>((uint8_t*)x, (uint8_t*)w, (uint8_t*)y, b, n, k, h, grid,
-                                                value_fp16);
+                                                mode);
 }
 extern "C" void ff_gate_heads_launch(void* stream, void* x, void* g, void* y, uint32_t b, uint32_t n,
                                      uint32_t p, uint32_t h, uint32_t rounded, uint32_t grid,

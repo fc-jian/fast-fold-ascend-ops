@@ -644,13 +644,13 @@ class Kernels:
             )
         return y
 
-    def project_heads(self, x, weight, *, value_fp16=False):
+    def project_heads(self, x, weight, *, value_fp16=False, grouped=True):
         """Return four [B,H,S,32] views without allocating a BSND projection."""
         b, n, k = x.shape
         total, width = weight.shape
         self._bf16(x, weight)
-        if type(value_fp16) is not bool:
-            raise ValueError("value_fp16 must be a boolean")
+        if type(value_fp16) is not bool or type(grouped) is not bool:
+            raise ValueError("value_fp16 and grouped must be booleans")
         if (
             width != k
             or not 64 <= k <= 512
@@ -674,16 +674,20 @@ class Kernels:
             k,
             total // 4,
             self.cube_grid,
-            int(value_fp16),
+            int(value_fp16) | (int(grouped) << 1),
         )
         q, k, v, g = y.unbind(0)
         return q, k, v.view(torch.float16) if value_fp16 else v, g
 
-    def bias_attention(self, q, k, v, bias, *, layout="BNSD", scale=None, stages=None):
+    def bias_attention(
+        self, q, k, v, bias, *, layout="BNSD", scale=None, stages=None, tiled=True
+    ):
         """Attention with a shared additive bias and complete softmax rows.
 
         Bias determines the padded size and must mask every extra key.
         Use finite logits, including the bias of discarded queries.
+        With tiled=True the kernel chooses a query tile and independent
+        accumulators according to the padded key and head dimensions.
         """
         if (
             q.ndim != 4
@@ -729,7 +733,11 @@ class Kernels:
             raise ValueError(
                 "Expected D=32/48 and bias [1,H,P,P], 256 <= P <= 1024, aligned to 64"
             )
-        rows = 64 if n <= 512 else 32
+        if type(tiled) is not bool:
+            raise ValueError("tiled must be a bool")
+        # Keep the final query tile inside the padded rows of the bias.
+        medium = tiled and 512 < n <= 640 and length <= n // 48 * 48
+        rows = 64 if n <= 512 else 48 if medium else 32
         # Reserve at least one more query tile than the pipeline depth.
         # Larger tiles require more overlap on an otherwise idle Cube.
         if stages is None:
@@ -748,6 +756,7 @@ class Kernels:
             int(layout == "BSND")
             | (int(q.dtype == torch.float16) << 1)
             | ((stages - 3) << 2)
+            | (int(tiled) << 4)
         )
         self.lib.ff_bias_attention_launch(
             torch.npu.current_stream().npu_stream,
@@ -1198,11 +1207,13 @@ class Kernels:
         )
         return y
 
-    def crop_norm(self, x, n, gamma, beta, eps=1e-5):
+    def crop_norm(self, x, n, gamma, beta, eps=1e-5, *, grouped=True):
         """Transpose and normalize a [C,P,P] product in vector tiles."""
         c, p, q = x.shape
         self._bf16(gamma, beta)
         plane = x.stride(0)
+        if type(grouped) is not bool:
+            raise ValueError("grouped must be a bool")
         if (
             x.device != gamma.device
             or x.dtype != torch.bfloat16
@@ -1238,6 +1249,7 @@ class Kernels:
             eps,
             self.grid,
             plane,
+            int(grouped),
         )
         return y
 

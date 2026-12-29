@@ -14,9 +14,15 @@ namespace {
 // rows the width is known, so a single input queue leaves room for a
 // larger tile and two outstanding writes. Reserve full Brcb groups even
 // if the final group has fewer than eight rows.
-template <int Features = 0, bool Ordered = false, bool Project = false> class PairLayerNorm {
-    static constexpr int Tile = Features ? 12288 : T;
-    static constexpr int R = Project ? ffnorm::RowShape<Features>::R : (Features ? Tile / Features : 16);
+template <int Features = 0, bool Ordered = false, bool Project = false, int CropWidth = 0>
+class PairLayerNorm {
+    // The crop path transposes one or two 16-row slices in the same scratch
+    // before casting. The wider shape is limited by the two FP32 workspaces.
+    static constexpr int CropRows = CropWidth && CropWidth <= 320 ? 32 : 16;
+    static_assert(!CropWidth || (CropWidth <= 512 && CropWidth % 64 == 0));
+    static constexpr int Tile = CropWidth ? CropRows * CropWidth : Features ? 12288 : T;
+    static constexpr int R =
+        Project ? ffnorm::RowShape<Features>::R : (Features ? Tile / Features : CropRows);
     static constexpr int Aligned = (R + 7) / 8 * 8;
     constexpr static int C = 512;
     TPipe pipe;
@@ -47,6 +53,8 @@ template <int Features = 0, bool Ordered = false, bool Project = false> class Pa
     }
 
     __aicore__ inline void normalize(uint32_t nr, uint32_t write, uint32_t c, float eps) {
+        if constexpr (CropWidth)
+            c = CropWidth;
         auto u = temp.Get<float>();
         auto v = u[Tile];
         auto part = v[Tile];
@@ -61,8 +69,12 @@ template <int Features = 0, bool Ordered = false, bool Project = false> class Pa
         const uint32_t count = nr * c;
         mean(u, part, scalar, c, nr, v);
         Brcb(expanded, scalar, (nr + 7) / 8, BrcbRepeatParams{1, 8});
-        for (uint32_t k = 0; k < c; k += 64)
-            Sub(u[k], u[k], expanded, 64, nr, row);
+        constexpr uint32_t span = CropWidth ? CropWidth : 64;
+        for (uint32_t j = 0; j < c; j += span) {
+#pragma unroll
+            for (uint32_t i = 0; i < span; i += 64)
+                Sub(u[j + i], u[j + i], expanded, 64, nr, row);
+        }
         Mul(v, u, u, count);
         mean(v, part, scalar, c, nr, v);
         Adds(scalar, scalar, eps, nr);
@@ -70,10 +82,14 @@ template <int Features = 0, bool Ordered = false, bool Project = false> class Pa
         Duplicate(part, 1.0f, nr);
         Div(scalar, part, scalar, nr);
         Brcb(expanded, scalar, (nr + 7) / 8, BrcbRepeatParams{1, 8});
-        for (uint32_t k = 0; k < c; k += 64) {
-            Mul(u[k], u[k], expanded, 64, nr, row);
-            Mul(u[k], u[k], weight[k], 64, nr, col);
-            Add(u[k], u[k], bias[k], 64, nr, col);
+        for (uint32_t j = 0; j < c; j += span) {
+#pragma unroll
+            for (uint32_t i = 0; i < span; i += 64) {
+                const uint32_t k = j + i;
+                Mul(u[k], u[k], expanded, 64, nr, row);
+                Mul(u[k], u[k], weight[k], 64, nr, col);
+                Add(u[k], u[k], bias[k], 64, nr, col);
+            }
         }
         auto z = out.AllocTensor<bfloat16_t>();
         Cast(z, u, RoundMode::CAST_RINT, count);
@@ -88,6 +104,8 @@ template <int Features = 0, bool Ordered = false, bool Project = false> class Pa
     __aicore__ inline void run(GM_ADDR x, GM_ADDR g, GM_ADDR b, GM_ADDR y, uint32_t n, uint32_t c,
                                float eps, float reciprocal, uint32_t valid = 0, uint32_t stride = 0,
                                uint32_t p = 0, uint32_t plane = 0, uint32_t grid = 0) {
+        if constexpr (CropWidth)
+            c = CropWidth;
         inv = reciprocal;
         src.SetGlobalBuffer((__gm__ bfloat16_t*)x, Block ? plane * c : n * c);
         gamma.SetGlobalBuffer((__gm__ bfloat16_t*)g, c);
@@ -150,7 +168,11 @@ template <int Features = 0, bool Ordered = false, bool Project = false> class Pa
             // Read across the contiguous columns of the channel-major product.
             // Keep each 16-row transpose in the vector scratch until Cast has
             // consumed it, then reuse the same buffer for the variance.
-            for (uint32_t tile = GetBlockIdx(); tile < n * tiles; tile += GetBlockNum()) {
+            // Adjacent tiles on one core keep the same channel planes hot.
+            const uint32_t id = GetBlockIdx(), gridSize = GetBlockNum();
+            const uint32_t first = CropWidth ? n * tiles * id / gridSize : id;
+            const uint32_t end = CropWidth ? n * tiles * (id + 1) / gridSize : n * tiles;
+            for (uint32_t tile = first; tile < end; tile += CropWidth ? 1 : gridSize) {
                 const uint32_t batch = tile / tiles, start = tile % tiles * Block;
                 auto a = in.AllocTensor<bfloat16_t>();
                 // A gap at the end of each matrix can exceed the 16-bit skip in
@@ -171,14 +193,17 @@ template <int Features = 0, bool Ordered = false, bool Project = false> class Pa
                 for (uint32_t j = 0; j < Block && start + j < n; j += R) {
                     const uint32_t nr = n - start - j < R ? n - start - j : R;
                     const uint32_t count = nr * c, write = (batch * n + start + j) * c;
-                    LocalTensor<half> from[16], to[16];
 #pragma unroll
-                    for (int k = 0; k < 16; k++) {
-                        from[k] = in_half[k * Block + j];
-                        to[k] = tile_half[k * c];
+                    for (uint32_t q = 0; q < R; q += 16) {
+                        LocalTensor<half> from[16], to[16];
+#pragma unroll
+                        for (int k = 0; k < 16; k++) {
+                            from[k] = in_half[k * Block + j + q];
+                            to[k] = tile_half[(k + q) * c];
+                        }
+                        TransDataTo5HD<half>(
+                            to, from, TransDataTo5HDParams{false, false, (uint8_t)(c / 16), 1, Block});
                     }
-                    TransDataTo5HD<half>(to, from,
-                                         TransDataTo5HDParams{false, false, (uint8_t)(c / 16), 1, Block});
                     Cast(u, v.ReinterpretCast<bfloat16_t>(), RoundMode::CAST_NONE, count);
                     normalize(nr, write, c, eps);
                 }
@@ -259,8 +284,21 @@ __aicore__ inline void pair_norm(GM_ADDR x, GM_ADDR g, GM_ADDR b, GM_ADDR y, uin
 
 extern "C" __global__ __aicore__ void ff_crop_norm(GM_ADDR x, GM_ADDR g, GM_ADDR b, GM_ADDR y, uint32_t n,
                                                    uint32_t p, uint32_t c, float eps, float inv,
-                                                   uint32_t plane) {
+                                                   uint32_t plane, uint32_t grouped) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (grouped) {
+        switch (c) {
+        case 256:
+            return PairLayerNorm<0, false, false, 256>().run<false, 32>(x, g, b, y, n, 256, eps, inv, 0,
+                                                                        0, p, plane);
+        case 320:
+            return PairLayerNorm<0, false, false, 320>().run<false, 32>(x, g, b, y, n, 320, eps, inv, 0,
+                                                                        0, p, plane);
+        case 512:
+            return PairLayerNorm<0, false, false, 512>().run<false, 32>(x, g, b, y, n, 512, eps, inv, 0,
+                                                                        0, p, plane);
+        }
+    }
     PairLayerNorm<> kernel;
     if (c > 256 && (p % 512 || plane != p * p))
         kernel.run<false, 32>(x, g, b, y, n, c, eps, inv, 0, 0, p, plane);
@@ -268,9 +306,10 @@ extern "C" __global__ __aicore__ void ff_crop_norm(GM_ADDR x, GM_ADDR g, GM_ADDR
         kernel.run<false, 64>(x, g, b, y, n, c, eps, inv, 0, 0, p, plane);
 }
 extern "C" void ff_crop_norm_launch(void* stream, void* x, void* g, void* b, void* y, uint32_t n,
-                                    uint32_t p, uint32_t c, float eps, uint32_t grid, uint32_t plane) {
+                                    uint32_t p, uint32_t c, float eps, uint32_t grid, uint32_t plane,
+                                    uint32_t grouped) {
     ff_crop_norm<<<grid, nullptr, stream>>>((uint8_t*)x, (uint8_t*)g, (uint8_t*)b, (uint8_t*)y, n, p, c,
-                                            eps, 1.f / c, plane);
+                                            eps, 1.f / c, plane, grouped);
 }
 
 extern "C" __global__ __aicore__ void ff_pair_norm(GM_ADDR x, GM_ADDR g, GM_ADDR b, GM_ADDR y, uint32_t n,

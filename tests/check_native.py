@@ -194,6 +194,17 @@ def main():
             kernels.project_swiglu(x, packed, round_silu=True),
             (torch.nn.functional.silu(left) * right).cpu(),
         )
+    for n, c in ((1, 256), (45, 320), (77, 512), (156, 320), (177, 256), (259, 512)):
+        p = (n + 127) // 128 * 128
+        z = sample(c, p * p + 128).npu()[:, : p * p].view(c, p, p)
+        g, b = sample(c).npu(), sample(c).npu()
+        torch.testing.assert_close(
+            kernels.crop_norm(z, n, g, b),
+            kernels.crop_norm(z, n, g, b, grouped=False),
+            atol=0,
+            rtol=0,
+        )
+
     # Exercise both partial tiles and multi-core reuse of ring slots.
     for n, k, h in ((1, 64, 64), (75, 192, 128), (259, 256, 320)):
         x = sample(n, n, k).npu()
@@ -217,24 +228,26 @@ def main():
         gate_in = sample(2, n, k).npu()
         matrix = weights[: 2 * h] if h % 128 == 0 else weights
         packed = kernels.pack_dual(matrix)
-        pre = F.linear(gate_in.flatten(0, 1), matrix)
-        check(
-            "project_swiglu",
-            kernels.project_swiglu(gate_in.flatten(0, 1), packed),
-            torch_npu.npu_swiglu(pre, dim=-1).cpu(),
-        )
-        # Unaligned vendor GEMMs may rotate their inner accumulation order.
-        # Compare to both the original matrix and an aligned reference that
-        # isolates the activation rounding, keeping all original rows.
+        # Compare with the original shape as well as a 16-row aligned
+        # reference. The library GEMM may choose a different FP32 reduction
+        # order on a ragged input. Check both SwiGLU rounding policies.
         x2 = gate_in.flatten(0, 1)
-        obtained = kernels.project_swiglu(x2, packed, round_silu=True)
-        a, b = pre.chunk(2, -1)
-        expected = F.silu(a) * b
-        drift = (obtained - expected).float().norm() / expected.float().norm()
-        assert float(drift) < 0.00015, drift
+        pre = F.linear(x2, matrix)
         padded = F.pad(x2, (0, 0, 0, (-len(x2)) % 16))
-        a, b = F.linear(padded, matrix)[: len(x2)].chunk(2, -1)
-        check("project_swiglu", obtained, (F.silu(a) * b).cpu(), exact=True)
+        aligned = F.linear(padded, matrix)[: len(x2)]
+        for rounded in (False, True):
+            actual = kernels.project_swiglu(x2, packed, round_silu=rounded)
+
+            def activate(x):
+                if not rounded:
+                    return torch_npu.npu_swiglu(x, dim=-1)
+                a, b = x.chunk(2, -1)
+                return F.silu(a) * b
+
+            expected = activate(pre)
+            drift = (actual.float() - expected.float()).norm() / expected.float().norm()
+            assert float(drift) < 0.00015, drift
+            check("project_swiglu", actual, activate(aligned).cpu(), exact=True)
         valid = min(n, 128)
         inputs = sample(2, 128, k).npu()
         out = kernels.project_heads(inputs, weights)
@@ -700,6 +713,15 @@ def main():
             (327, 384, 48, "BSND"),
             (403, 448, 48, "BNSD"),
             (477, 512, 48, "BSND"),
+            (513, 576, 32, "BSND"),
+            (576, 576, 48, "BNSD"),
+            (624, 640, 32, "BNSD"),
+            (625, 640, 32, "BSND"),
+            (625, 640, 48, "BNSD"),
+            (640, 640, 48, "BSND"),
+            (748, 768, 32, "BNSD"),
+            (825, 896, 32, "BSND"),
+            (932, 960, 48, "BNSD"),
             (513, 640, 48, "BSND"),
             (600, 640, 48, "BSND"),
             (665, 768, 48, "BNSD"),
@@ -737,7 +759,18 @@ def main():
             torch.testing.assert_close(
                 y, kernels.bias_attention(q, k, v, bias, layout=layout), rtol=0, atol=0
             )
+            single = kernels.bias_attention(q, k, v, bias, layout=layout, tiled=False)
+            torch.testing.assert_close(y, single, rtol=0, atol=0)
             print("ff_bias_attention", dt, layout, length, padded, d, rel, flush=True)
+
+    # Exercise the five output groups with a partial final scheduling span.
+    x = torch.randn((512, 513, 320), dtype=torch.bfloat16, device="npu")
+    w = sample(1280, 320).npu()
+    ref = kernels.project_heads(x, w, value_fp16=True, grouped=False)
+    result = kernels.project_heads(x, w, value_fp16=True)
+    for left, right in zip(ref, result, strict=True):
+        assert torch.equal(left, right)
+    del ref, result, x, w, left, right
 
     # A mixed projection rounds only the requested group to FP16.
     x = sample(2, 73, 256).npu()
