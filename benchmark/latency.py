@@ -60,10 +60,27 @@ def main():
     h, params = tensor(5, n, 768), tensor(1, n, 1536)
     atoms = tensor(5, n * 8, 768)
     offsets = torch.arange(n + 1, dtype=torch.int32).mul(8).npu()
+    wt = tensor(4 * c, c)
+    wt_packed = kernels.pack_dual(wt)
+    seq = (n + 127) // 128 * 128
+    src = tensor(2, seq, c)
+    heads = tensor(2, c // 32, seq, 32)
+    output = kernels.pack_dual(wt[: 2 * c])
+    unit = tensor(n, c).float()
+    bank = tensor(8, c).float()
+    kv = tensor(1, n, 2 * c)
     ops = {
+        "ff_scale_rows": lambda: kernels.scale_rows(unit, bank, torch.bfloat16),
+        "ff_window_pack": lambda: kernels.window_pack(x[:1], kv, 32, 128),
+        "ff_project_residual": lambda: kernels.project_residual(x, g, output, r),
+        "ff_project_gate": lambda: kernels.project_gate(x, wt_packed),
+        "ff_project_swiglu": lambda: kernels.project_swiglu(x.flatten(0, 1), wt_packed),
+        "ff_project_heads": lambda: kernels.project_heads(src, wt),
+        "ff_gate_heads": lambda: kernels.gate_heads(heads, heads, n),
         "ff_gate": lambda: kernels.gate(x, g),
         "ff_gate_trim": lambda: kernels.gate_trim(q, k, n),
         "ff_gate_transpose": lambda: kernels.transpose(packed),
+        "ff_crop_norm": lambda: kernels.crop_norm(product, n, a, b),
         "ff_crop": lambda: kernels.crop(product, n),
         "ff_pair_norm": lambda: kernels.norm(x, a, b),
         "ff_norm_pad": lambda: kernels.norm(x, a, b, padded=p),

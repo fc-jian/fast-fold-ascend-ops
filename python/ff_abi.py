@@ -1,24 +1,43 @@
 """C ABI for the native kernels. Importing this module needs no model or device."""
+
 from ctypes import CDLL, c_float, c_uint32, c_void_p
 from pathlib import Path
 
-ABI_VERSION = 1
+ABI_VERSION = 20
 LIBRARY = "libffpair.so"
 
 # Each signature starts with the current stream, followed by device pointers,
-# then uint32 or float scalars. The final uint32 is the vector-core grid size.
+# then uint32 or float scalars. The final uint32 is the launch grid size.
 P, U, F = c_void_p, c_uint32, c_float
 SIGNATURES = {
-    "gate":           (P, P, P, P, U, U),
-    "gate_trim":      (P, P, P, P, U, U, U, U),
+    "scale_add_norm": (P, P, P, P, P, P, P, U, U, U, F, U, U),
+    "scale_add": (P, P, P, P, P, U, U, U, U, U),
+    "strided_gate": (P, P, P, P, U, U, U, U, U, U, U),
+    "scale_rows": (P, P, P, P, U, U, U, U, U),
+    "window_pack": (P, P, P, P, P, P, U, U, U, U, U, U, U, U),
+    "project_add": (P, P, P, P, P, P, U, U, U, U),
+    "project_add_transpose": (P, P, P, P, P, P, U, U, U, U, U),
+    "project_gate": (P, P, P, P, P, U, U, U, U, U, U),
+    "batch_dot": (P, P, P, P, U, U, U, U, U, U),
+    "project_swiglu": (P, P, P, P, P, U, U, U, U, U),
+    "project_residual": (P, P, P, P, P, P, P, U, U, U, U, U),
+    "gate_project_add": (P, P, P, P, P, P, P, U, U, U, U, U, U, U, U),
+    "project_split": (P, P, P, P, P, U, U, U, U, U, U, U, U, U, U),
+    "project_heads": (P, P, P, P, U, U, U, U, U, U),
+    "bias_attention": (P, P, P, P, P, P, P, P, U, U, U, U, F, U, U, U),
+    "gate_heads": (P, P, P, P, U, U, U, U, U, U, U, U),
+    "gate": (P, P, P, P, U, U, U),
+    "gate_trim": (P, P, P, P, U, U, U, U, U),
     "gate_transpose": (P, P, P, U, U, U, U),
-    "crop":           (P, P, P, U, U, U, U),
-    "pair_norm":      (P, P, P, P, P, U, U, F, U),
-    "norm_pad":       (P, P, P, P, P, U, U, F, U, U, U),
-    "gate_residual":  (P, P, P, P, P, U, U),
-    "add_transpose":  (P, P, P, P, U, U, U),
-    "adaptive":       (P, P, P, P, U, U, U, F, U, U),
-    "relu_segment":   (P, P, P, P, U, U, U, U, U),
+    "crop_norm": (P, P, P, P, P, U, U, U, F, U, U),
+    "crop": (P, P, P, U, U, U, U),
+    "norm_project": (P, P, P, P, P, P, P, U, U, U, F, U, U),
+    "pair_norm": (P, P, P, P, P, U, U, F, U, U),
+    "norm_pad": (P, P, P, P, P, U, U, F, U, U, U),
+    "gate_residual": (P, P, P, P, P, U, U),
+    "add_transpose": (P, P, P, P, U, U, U),
+    "adaptive": (P, P, P, P, U, U, U, F, U, U),
+    "relu_segment": (P, P, P, P, U, U, U, U, U),
 }
 
 
@@ -36,5 +55,7 @@ def load_library(path=None):
             fn.argtypes = signature
             fn.restype = None
     except AttributeError as exc:
-        raise RuntimeError(f"Incomplete ff ABI {ABI_VERSION}. Rebuild {LIBRARY}.") from exc
+        raise RuntimeError(
+            f"Incomplete ff ABI {ABI_VERSION}. Rebuild {LIBRARY}."
+        ) from exc
     return lib

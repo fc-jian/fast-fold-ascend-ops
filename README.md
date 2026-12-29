@@ -1,16 +1,28 @@
 # fast-fold-ascend-ops
 
-Ten Ascend C kernels for pair and diffusion layers. The shared library exports a [C ABI](include/ff_ops.h) for asynchronous calls on the caller’s stream. The build needs CANN and an ARM64 toolchain. Model code, weights and a container runtime are unnecessary.
+This library provides 28 Ascend C kernels for inference on Ascend 910_93. It exposes an asynchronous [C ABI](include/ff_ops.h) and [PyTorch bindings](python/native_ops.py). The kernels take tensors and dimensions. The library has no dependency on a particular model, checkpoint or container.
 
-| Operation | Kernels |
+| Operation | Entry points |
 |---|---|
-| Pair gating and layout | `ff_gate`, `ff_gate_trim`, `ff_gate_transpose`, `ff_crop` |
-| Normalization and residuals | `ff_pair_norm`, `ff_norm_pad`, `ff_gate_residual`, `ff_add_transpose` |
-| Diffusion | `ff_adaptive`, `ff_relu_segment` |
+| Dense projections | `ff_project_gate`, `ff_project_swiglu`, `ff_project_residual`, `ff_project_add`, `ff_project_add_transpose`, `ff_project_split` |
+| Attention | `ff_project_heads`, `ff_bias_attention`, `ff_gate_heads`, `ff_gate_project_add`, `ff_window_pack` |
+| Matrix products and layout | `ff_batch_dot`, `ff_gate_transpose`, `ff_crop`, `ff_add_transpose` |
+| Normalization | `ff_pair_norm`, `ff_norm_project`, `ff_norm_pad`, `ff_crop_norm`, `ff_adaptive` |
+| Gates and residuals | `ff_gate`, `ff_gate_trim`, `ff_gate_residual`, `ff_scale_add`, `ff_scale_add_norm`, `ff_strided_gate` |
+| Scaling and reduction | `ff_scale_rows`, `ff_relu_segment` |
+
+## Choosing a fusion
+
+- Use `norm_project` when the normalized activations feed both a narrow linear map and a second consumer. Vector cores write BF16 rows that a matrix core projects while the next rows are being normalized.
+- Use `project_heads` for four projections with 32-channel heads. It computes consecutive rows across sequence boundaries and stores each projection directly in head-major order. `bias_attention` computes full softmax rows with one additive bias shared across the batch. The scratch allocation depends on tile width and core count. It is independent of the number of heads and batch items.
+- Use `gate_project_add` to consume head-major values and gates, trim padding, project, add a residual and optionally transpose in one launch. `project_residual` supports different inputs for the value and gate projections.
+- Use `scale_add_norm` when one block's gated residual feeds the adaptive normalization of the next block. It returns both outputs so the caller can keep the original residual precision.
+
+The [operator contracts](docs/operators.md) cover layouts, data types, workspace sizes, rounding boundaries and launch arguments. Model-specific choices, such as which path to use for sensitive layers, belong in the caller.
 
 ## Build
 
-Tested on Linux ARM64 with CANN 9.0.1 and Ascend910_9382. The build targets `dav-2201`. Run from the repository root.
+ABI version **20**. Tested on Linux ARM64 with CANN 9.0.1 and Ascend910_9382. The build targets `dav-2201`. Run from the repository root.
 
 ```bash
 source /usr/local/Ascend/cann-9.0.1/set_env.sh
@@ -46,9 +58,13 @@ PY
 python3 -B -m unittest discover -s tests -v  # CPU, standard library
 python3 -B tests/check_native.py             # NPU, numerical comparisons
 python3 -B benchmark/latency.py --length 257
+python3 -B benchmark/fusion.py --repeats 5
+python3 -B benchmark/attention.py --repeats 5
 ```
 
-The microbenchmark uses synthetic BF16 tensors on device. It reports median microseconds per call across nine groups of 25 launches after ten warm-ups. Each group ends with a stream synchronization. Results include Python dispatch and output allocation. Use the [benchmark source](benchmark/latency.py) for the exact shapes.
+The [latency benchmark](benchmark/latency.py) uses synthetic BF16 tensors on device. It reports median microseconds per call across nine groups of 25 launches after ten warm-ups. Each group ends with a stream synchronization. Results include Python dispatch and output allocation.
+
+[Projection comparisons](benchmark/fusion.py) use dense tensors at four lengths and three widths. Each pair uses the same inputs and weights. The script checks the relative output error before timing the separate and fused calls. [Attention comparisons](benchmark/attention.py) use the CANN fused attention API as the reference. The 32-channel test times independent launches. The 48-channel test times graph replays. It excludes bias preparation, graph capture and host transfers. These are synthetic kernel measurements. End-to-end results belong to the inference project.
 
 ## License
 

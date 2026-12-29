@@ -48,6 +48,15 @@ class NativeRelease(unittest.TestCase):
         )
         self.assertCountEqual(calls, expected)
 
+    def test_readme_inventory(self):
+        self.assertIn(f"ABI version **{ff_abi.ABI_VERSION}**", read("README.md"))
+        self.assertIn(
+            f"ABI version {ff_abi.ABI_VERSION} uses", read("docs/operators.md")
+        )
+        table = read("README.md").split("## Choosing a fusion")[0]
+        names = re.findall(r"`ff_(\w+)`", table)
+        self.assertCountEqual(names, ff_abi.SIGNATURES)
+
     def test_reject_incompatible_library(self):
         with patch.object(ff_abi, "CDLL", return_value=object()):
             with self.assertRaisesRegex(RuntimeError, "Incomplete ff ABI"):
