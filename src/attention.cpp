@@ -5,7 +5,9 @@ using namespace AscendC;
 namespace ffbias {
 using BF = bfloat16_t;
 constexpr uint32_t Gap = 256;
-constexpr uint16_t Ready = 10, Computed = 11;
+constexpr uint16_t Ready = 10, Computed = 11, ResultReady = 12;
+constexpr uint32_t Slots = 8;
+enum class Fusion { None, Project, Gate };
 
 // Skip complete padding-only query tiles. The normal prefetch schedule
 // needs one more iteration than the ring depth to release the previous V.
@@ -42,11 +44,15 @@ struct Schedule {
 #ifdef SPLIT_CORE_CUBE
 // With 48-wide heads, a full K or V no longer fits L0B above 682 keys.
 // Split the key axis, keep both partial products in FP32 and stream Q.
-template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> class Dot {
+template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false, Fusion F = Fusion::None>
+struct Dot {
+    static constexpr bool Gated = F == Fusion::Gate;
+    static_assert(!Gated || D == 48);
+    static_assert(F != Fusion::Project || (Stripes && D == 32));
     // Split also partitions PV along K. Stripes partitions only the output
     // columns of QK. Two separate stores preserve the softmax row order.
     static constexpr uint32_t ScoreTiles = Stripes ? 2 : (Split ? 2 : 1);
-    static constexpr uint32_t Chunks = Split ? 2 : 1;
+    static constexpr uint32_t Chunks = Split || F == Fusion::Project ? 2 : 1;
     TPipe pipe;
     TQue<QuePosition::A1, 1> q1;
     TQue<QuePosition::B1, 1> kv1;
@@ -58,7 +64,14 @@ template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> clas
     // to the requested type only at the matrix products and output store.
     GlobalTensor<BF> q, k, v, soft, out;
     GlobalTensor<half> score, halfOut;
-    uint32_t heads, length, rowStep, n;
+    uint32_t heads, length, rowStep, n, emitted;
+    // The vector store of P follows the load of the same score. The next
+    // QK store in that slot follows the PV read. These two dependencies
+    // allow the caller to share one bounded exchange buffer in both directions.
+    __aicore__ inline void exchange(GM_ADDR s_, GM_ADDR p_, uint32_t id, uint32_t size) {
+        soft.SetGlobalBuffer((__gm__ BF*)p_ + id * (size + Gap), size);
+        score.SetGlobalBuffer((__gm__ half*)s_ + id * (size + Gap), size);
+    }
     bool interleaved, fp16, separate;
 
     __aicore__ inline uint32_t offset(uint32_t bh) const {
@@ -146,7 +159,7 @@ template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> clas
         if (row < length) {
             const uint32_t count = length - row < M ? length - row : M;
             FixpipeParamsV220 cfg{D, (uint16_t)count, M, rowStep, false};
-            uint32_t dest = offset(bh) + row * rowStep;
+            uint32_t dest = Gated ? (emitted % Slots) * M * D : offset(bh) + row * rowStep;
             if (fp16) {
                 cfg.quantPre = QuantMode_t::F322F16;
                 Fixpipe<half, float, CFG_ROW_MAJOR>(halfOut[dest], z, cfg);
@@ -156,6 +169,10 @@ template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> clas
             }
         }
         accum.FreeTensor(z);
+        if constexpr (Gated) {
+            ++emitted;
+            CrossCoreSetFlag<2, PIPE_FIX>(ResultReady);
+        }
     }
 
     __aicore__ inline void write_scores(LocalTensor<float> d, uint32_t off, uint32_t width) {
@@ -232,10 +249,16 @@ template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> clas
         q.SetGlobalBuffer((__gm__ BF*)q_, total);
         k.SetGlobalBuffer((__gm__ BF*)k_, total);
         v.SetGlobalBuffer((__gm__ BF*)v_, total);
-        out.SetGlobalBuffer((__gm__ BF*)out_, total);
-        halfOut.SetGlobalBuffer((__gm__ half*)out_, total);
-        soft.SetGlobalBuffer((__gm__ BF*)p_ + id * (stages * tmp + Gap), stages * tmp);
-        score.SetGlobalBuffer((__gm__ half*)s_ + id * (stages * tmp + Gap), stages * tmp);
+        if constexpr (Gated) {
+            emitted = 0;
+            auto base = (__gm__ BF*)s_ + grid * (stages * tmp + Gap) + id * Slots * M * D;
+            out.SetGlobalBuffer(base, Slots * M * D);
+            halfOut.SetGlobalBuffer((__gm__ half*)base, Slots * M * D);
+        } else {
+            out.SetGlobalBuffer((__gm__ BF*)out_, total);
+            halfOut.SetGlobalBuffer((__gm__ half*)out_, total);
+        }
+        exchange(s_, p_, id, stages * tmp);
         pipe.InitBuffer(q1, 2, 2 * (Split ? M * D : span));
         pipe.InitBuffer(kv1, 2, 4 * span);
         pipe.InitBuffer(prob, 1, 2 * tmp);
@@ -289,20 +312,25 @@ template <uint32_t M, uint32_t D, bool Split = false, bool Stripes = false> clas
         }
     }
 };
+
+#include "projected_attention.h"
 #endif
 #ifdef SPLIT_CORE_VEC
-template <uint32_t M, uint32_t P = 0> class Soft {
+#include "attention_gate.h"
+template <uint32_t M, uint32_t P = 0, Fusion F = Fusion::None> class Soft {
+    static constexpr bool Gated = F == Fusion::Gate;
     static constexpr uint32_t H = M / 2;
     TPipe pipe;
     TQue<QuePosition::VECIN, 1> in, extra;
     TQue<QuePosition::VECOUT, 1> out;
-    TBuf<QuePosition::VECCALC> aux;
+    TBuf<QuePosition::VECCALC> aux, skew;
 
     GlobalTensor<half> scores, bias, probs;
 
   public:
     __aicore__ inline void run(GM_ADDR b_, GM_ADDR s_, GM_ADDR p_, uint32_t b, uint32_t h, uint32_t width,
-                               uint32_t grid, float scale, uint32_t valid, uint32_t stages) {
+                               uint32_t grid, float scale, uint32_t valid, uint32_t stages,
+                               GM_ADDR gate = nullptr, GM_ADDR output = nullptr, bool fp16 = false) {
         const uint32_t n = P ? P : width;
         const uint32_t id = GetBlockIdx() / 2, lane = GetBlockIdx() % 2, num = H * n;
         bias.SetGlobalBuffer((__gm__ half*)b_, h * n * n);
@@ -310,12 +338,18 @@ template <uint32_t M, uint32_t P = 0> class Soft {
         probs.SetGlobalBuffer((__gm__ half*)p_ + id * (stages * M * n + Gap), stages * M * n);
         const uint32_t nbuf = num <= 14336 ? 2 : 1;
         pipe.InitBuffer(in, 2, num * 2);
+        // Offset simultaneous reads in UB for the static wide tiles.
+        if constexpr (P == 1024 || (P && F != Fusion::None))
+            pipe.InitBuffer(skew, 256);
         pipe.InitBuffer(extra, nbuf, num * 2);
         pipe.InitBuffer(out, 2, num * 2);
         // With 24 rows, a second contiguous vector of 24 halves would
         // start at a 16-byte offset. Align both scalar arrays to 32 bytes.
         constexpr uint32_t Span = (H + 15) / 16 * 16;
         pipe.InitBuffer(aux, 2 * (H * (128 + 16) + 2 * Span));
+        GateTail<M> tail;
+        if constexpr (Gated)
+            tail.init(pipe, gate, s_, output, b, h, valid, stages, grid, stages * M * n, fp16);
         auto part = aux.Get<half>();
         auto scalar = part[H * 128];
         auto ones = scalar[Span];
@@ -326,6 +360,11 @@ template <uint32_t M, uint32_t P = 0> class Soft {
         uint32_t slot = 0;
         Schedule schedule;
         schedule.init(b * h, grid, query_tiles<M>(valid, stages));
+        // A projected head belongs to a single core for its entire lifetime.
+        if constexpr (F == Fusion::Project) {
+            schedule.parts = 1;
+            schedule.stop = b * h;
+        }
         for (uint32_t work = id; work < schedule.stop; work += grid) {
             uint32_t head = schedule.index(work) % h, begin, end;
             schedule.range(work, begin, end);
@@ -376,8 +415,12 @@ template <uint32_t M, uint32_t P = 0> class Soft {
                 DataCopy(probs[off], p, num);
                 CrossCoreSetFlag<2, PIPE_MTE3>(Computed);
                 out.FreeTensor(p);
+                if constexpr (Gated)
+                    tail.submit(in, out, schedule.index(work), i * M);
             }
         }
+        if constexpr (Gated)
+            tail.drain(in, out);
     }
 };
 #endif
@@ -438,4 +481,92 @@ extern "C" void ff_bias_attention_launch(void* stream, void* q, void* k, void* v
     ff_bias_attention<<<grid, nullptr, stream>>>((uint8_t*)q, (uint8_t*)k, (uint8_t*)v, (uint8_t*)a,
                                                  (uint8_t*)t, (uint8_t*)p, (uint8_t*)y, b, h, n, grid,
                                                  scale, valid, d, mode);
+}
+
+// Input and parameters are BF16. Parameters are packed [H,4,32,K] in
+// query, key, value, gate order. Scores and probabilities share a ring.
+extern "C" __global__ __aicore__ void ff_self_attention(GM_ADDR x, GM_ADDR w, GM_ADDR a, GM_ADDR t,
+                                                        GM_ADDR y, GM_ADDR g, uint32_t b, uint32_t h,
+                                                        uint32_t n, uint32_t grid, float scale,
+                                                        uint32_t valid, uint32_t k, uint32_t stages) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#ifdef SPLIT_CORE_CUBE
+    if (n == 512)
+        ffbias::Projected<64, 64>().run(x, w, t, y, g, b, h, n, grid, valid, k, stages);
+    else if ((n == 768 && k <= 320) || (n == 1024 && k <= 256))
+        ffbias::Projected<32, 64>().run(x, w, t, y, g, b, h, n, grid, valid, k, stages);
+    else
+        ffbias::Projected<32, 32>().run(x, w, t, y, g, b, h, n, grid, valid, k, stages);
+#elif defined(SPLIT_CORE_VEC)
+    if (n == 512)
+        ffbias::Soft<64, 512, ffbias::Fusion::Project>().run(a, t, t, b, h, n, grid, scale, valid,
+                                                             stages);
+    else if (n == 768)
+        ffbias::Soft<32, 768, ffbias::Fusion::Project>().run(a, t, t, b, h, n, grid, scale, valid,
+                                                             stages);
+    else
+        ffbias::Soft<32, 1024, ffbias::Fusion::Project>().run(a, t, t, b, h, n, grid, scale, valid,
+                                                              stages);
+#endif
+}
+extern "C" void ff_self_attention_launch(void* stream, void* x, void* w, void* a, void* t, void* y,
+                                         void* g, uint32_t b, uint32_t h, uint32_t n, uint32_t grid,
+                                         float scale, uint32_t valid, uint32_t k, uint32_t stages) {
+    ff_self_attention<<<grid, nullptr, stream>>>((uint8_t*)x, (uint8_t*)w, (uint8_t*)a, (uint8_t*)t,
+                                                 (uint8_t*)y, (uint8_t*)g, b, h, n, grid, scale, valid, k,
+                                                 stages);
+}
+
+// D=48. Read head-major Q/K/V and gate. Write the gated result in
+// sequence-major order. Bit 1 selects half precision for Q, K, gate and Y.
+extern "C" __global__ __aicore__ void ff_gated_attention(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR a,
+                                                         GM_ADDR g, GM_ADDR t, GM_ADDR y, uint32_t b,
+                                                         uint32_t h, uint32_t n, uint32_t grid,
+                                                         float scale, uint32_t valid, uint32_t mode) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    const bool medium = n == 640 && valid <= 624;
+#ifdef SPLIT_CORE_CUBE
+    if (n == 512)
+        ffbias::Dot<64, 48, false, true, ffbias::Fusion::Gate>().run(q, k, v, t, t, y, b, h, n, grid,
+                                                                     valid, mode);
+    else if (n < 512)
+        ffbias::Dot<64, 48, false, false, ffbias::Fusion::Gate>().run(q, k, v, t, t, y, b, h, n, grid,
+                                                                      valid, mode);
+    else if (medium)
+        ffbias::Dot<48, 48, false, false, ffbias::Fusion::Gate>().run(q, k, v, t, t, y, b, h, n, grid,
+                                                                      valid, mode);
+    else if (n <= 640)
+        ffbias::Dot<32, 48, false, false, ffbias::Fusion::Gate>().run(q, k, v, t, t, y, b, h, n, grid,
+                                                                      valid, mode);
+    else if (n == 1024)
+        ffbias::Dot<32, 48, true, true, ffbias::Fusion::Gate>().run(q, k, v, t, t, y, b, h, n, grid,
+                                                                    valid, mode);
+    else
+        ffbias::Dot<32, 48, true, false, ffbias::Fusion::Gate>().run(q, k, v, t, t, y, b, h, n, grid,
+                                                                     valid, mode);
+#elif defined(SPLIT_CORE_VEC)
+    const uint32_t stages = 3 + ((mode >> 2) & 3);
+    if (n == 256)
+        ffbias::Soft<64, 256, ffbias::Fusion::Gate>().run(a, t, t, b, h, n, grid, scale, valid, stages, g,
+                                                          y, mode & 2);
+    else if (n == 384)
+        ffbias::Soft<64, 384, ffbias::Fusion::Gate>().run(a, t, t, b, h, n, grid, scale, valid, stages, g,
+                                                          y, mode & 2);
+    else if (n == 512)
+        ffbias::Soft<64, 512, ffbias::Fusion::Gate>().run(a, t, t, b, h, n, grid, scale, valid, stages, g,
+                                                          y, mode & 2);
+    else if (medium)
+        ffbias::Soft<48, 640, ffbias::Fusion::Gate>().run(a, t, t, b, h, n, grid, scale, valid, stages, g,
+                                                          y, mode & 2);
+    else
+        ffbias::Soft<32, 0, ffbias::Fusion::Gate>().run(a, t, t, b, h, n, grid, scale, valid, stages, g,
+                                                        y, mode & 2);
+#endif
+}
+extern "C" void ff_gated_attention_launch(void* stream, void* q, void* k, void* v, void* a, void* g,
+                                          void* t, void* y, uint32_t b, uint32_t h, uint32_t n,
+                                          uint32_t grid, float scale, uint32_t valid, uint32_t mode) {
+    ff_gated_attention<<<grid, nullptr, stream>>>((uint8_t*)q, (uint8_t*)k, (uint8_t*)v, (uint8_t*)a,
+                                                  (uint8_t*)g, (uint8_t*)t, (uint8_t*)y, b, h, n, grid,
+                                                  scale, valid, mode);
 }

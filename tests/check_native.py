@@ -878,6 +878,109 @@ def main():
         )
         del args, value, gate_input, matrix, res
 
+    # Every valid row of the fused paths must agree with the composition,
+    # including the narrow stores between products and a partial last wave.
+    reference = Kernels(
+        os.environ["FF_NATIVE_LIB"], column_loads=False, shared_scratch=False
+    )
+
+    def masked(length, padded, h):
+        z = torch.randn(1, h, length, length, dtype=torch.float16, device="npu")
+        return F.pad(z, (0, padded - length, 0, padded - length), value=-10000.0)
+
+    for c, h, b, n, p in (
+        (64, 2, 1, 384, 512),
+        (256, 8, 17, 479, 512),
+        (512, 16, 4, 512, 512),
+        (320, 10, 9, 706, 768),
+        (512, 16, 6, 768, 768),
+        (256, 8, 16, 921, 1024),
+        (320, 10, 7, 1024, 1024),
+    ):
+        x = sample(b, n, c).npu()
+        w = (sample(4 * h * 32, c) * c**-0.5).npu()
+        pack = w.view(4, h, 32, c).transpose(0, 1).contiguous()
+        bias = masked(n, p, h)
+        q, keys, v, g = reference.project_heads(x, w, value_fp16=True)
+        ref = reference.bias_attention(q, keys, v, bias)
+        torch.testing.assert_close(
+            kernels.bias_attention(q, keys, v, bias), ref, rtol=0, atol=0
+        )
+        out, gate_result = kernels.self_attention(x, pack, bias)
+        check("self_attention", out, ref.cpu(), exact=True)
+        check("self_attention", gate_result, g.cpu(), exact=True)
+        del x, w, pack, q, keys, v, g, ref, out, gate_result, bias
+
+    for dtype in (torch.float16, torch.bfloat16):
+        for b, h, n in (
+            (1, 1, 192),
+            (5, 16, 324),
+            (9, 5, 495),
+            (3, 16, 624),
+            (1, 8, 625),
+            (5, 16, 749),
+            (5, 16, 839),
+            (5, 16, 985),
+        ):
+            p = (n + 127) // 128 * 128
+            bias = masked(n, p, h)
+            q, keys, g = (
+                torch.randn(b, h, n, 48, dtype=dtype, device="npu") for _ in range(3)
+            )
+            v = torch.randn_like(q, dtype=torch.float16)
+            ref = reference.bias_attention(q, keys, v, bias)
+            expected = reference.gate_heads(ref, g, n, round_sigmoid=True)
+            for depth in (None, 3):
+                check(
+                    "gated_attention",
+                    kernels.gated_attention(q, keys, v, bias, g, stages=depth),
+                    expected.cpu(),
+                    exact=True,
+                )
+            del q, keys, v, g, ref, expected, bias
+
+    for c in (256, 320, 512):
+        for b, s, p in ((1, 1, 1), (17, 37, 41), (15, 333, 384)):
+            h = c // 32
+            a, g = (sample(b, h, p, 32).npu() for _ in range(2))
+            r = sample(b, s, c).npu()
+            w = (sample(c, c) * c**-0.5).npu()
+            gamma, beta = sample(c).npu(), sample(c).npu()
+            proj = (sample(16, c) * c**-0.5).npu()
+            for swap in (False, True):
+                options = dict(
+                    round_sigmoid=swap,
+                    transpose=swap,
+                    band_rows=128 if c == 512 and swap else 0,
+                )
+                res = reference.gate_project_add(a, g, w, r, **options)
+                norm, scores = reference.norm_project(res, gamma, beta, proj, eps=2e-5)
+                for extra in (None, proj):
+                    outs = kernels.gate_project_norm(
+                        a, g, w, r, gamma, beta, eps=2e-5, projection=extra, **options
+                    )
+                    refs = (res, norm) if extra is None else (res, norm, scores)
+                    for y, ref in zip(outs, refs, strict=True):
+                        check("gate_project_norm", y, ref.cpu(), exact=True)
+        # Exercise the column load path above its row threshold.
+        x = sample(257, 257, c).npu()
+        w = (sample(4 * c, c) * c**-0.5).npu()
+        pack = kernels.pack_dual(w)
+        for actual, expected in (
+            (kernels.project_gate(x, pack), reference.project_gate(x, pack)),
+            (kernels.project_heads(x, w), reference.project_heads(x, w)),
+        ):
+            for y, ref in zip(actual, expected, strict=True):
+                torch.testing.assert_close(y, ref, atol=0, rtol=0)
+        flat = x.view(-1, c)
+        torch.testing.assert_close(
+            kernels.project_swiglu(flat, pack),
+            reference.project_swiglu(flat, pack),
+            atol=0,
+            rtol=0,
+        )
+        del x, w, pack, flat, actual, expected
+
     if seen != set(SIGNATURES):
         raise AssertionError("Native kernel coverage changed")
     print(f"Checked all {len(seen)} kernels")

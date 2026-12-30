@@ -3,7 +3,7 @@
 from ctypes import CDLL, c_float, c_uint32, c_void_p
 from pathlib import Path
 
-ABI_VERSION = 22
+ABI_VERSION = 23
 LIBRARY = "libffpair.so"
 
 # Each signature starts with the current stream, followed by device pointers,
@@ -17,14 +17,39 @@ SIGNATURES = {
     "window_pack": (P, P, P, P, P, P, U, U, U, U, U, U, U, U),
     "project_add": (P, P, P, P, P, P, U, U, U, U),
     "project_add_transpose": (P, P, P, P, P, P, U, U, U, U, U),
-    "project_gate": (P, P, P, P, P, U, U, U, U, U, U),
+    "project_gate": (P, P, P, P, P, U, U, U, U, U, U, U),
     "batch_dot": (P, P, P, P, U, U, U, U, U, U),
     "project_swiglu": (P, P, P, P, P, U, U, U, U, U),
     "project_residual": (P, P, P, P, P, P, P, U, U, U, U, U, U),
     "project_residual_norm": (P, P, P, P, P, P, P, P, P, P, P, P, U, U, U, F, U),
+    "gate_project_norm": (
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P,
+        U,
+        U,
+        U,
+        U,
+        U,
+        U,
+        U,
+        F,
+        F,
+    ),
     "gate_project_add": (P, P, P, P, P, P, P, U, U, U, U, U, U, U, U),
     "project_split": (P, P, P, P, P, U, U, U, U, U, U, U, U, U, U),
     "project_heads": (P, P, P, P, U, U, U, U, U, U),
+    "self_attention": (P, P, P, P, P, P, P, U, U, U, U, F, U, U, U),
+    "gated_attention": (P, P, P, P, P, P, P, P, U, U, U, U, F, U, U),
     "bias_attention": (P, P, P, P, P, P, P, P, U, U, U, U, F, U, U, U),
     "gate_heads": (P, P, P, P, U, U, U, U, U, U, U, U),
     "gate": (P, P, P, P, U, U, U),

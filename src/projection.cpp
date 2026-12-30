@@ -72,7 +72,7 @@ __aicore__ inline uint32_t ordered_k(uint32_t off, uint32_t k, uint32_t band) {
 }
 // L1 stores [K / 16, rows, 16]. Pack the L0A tail with its actual K
 // stride. This keeps 64-channel tails valid with 128-channel inner tiles.
-template <uint32_t M, uint32_t N, uint32_t Step, class Narrow = BF>
+template <uint32_t M, uint32_t N, uint32_t Step, bool Columns = false, class Narrow = BF>
 __aicore__ inline void product(TQue<QuePosition::A2, 1>& qa2, TQue<QuePosition::B2, 1>& qb2,
                                LocalTensor<Narrow> a, LocalTensor<Narrow> w, LocalTensor<float> c,
                                uint32_t k, bool init = true, bool bias = false, uint32_t band = 0,
@@ -82,10 +82,20 @@ __aicore__ inline void product(TQue<QuePosition::A2, 1>& qa2, TQue<QuePosition::
         const uint32_t source = ordered_k(l, k, band);
         auto a2 = qa2.AllocTensor<Narrow>();
         auto b2 = qb2.AllocTensor<Narrow>();
+        if constexpr (Columns) {
+            // The same NZ-to-ZZ permutation can walk either axis. An entire
+            // column of eight contiguous L1 blocks takes one instruction
+            // when the destination skips the other three depth blocks.
+            static_assert(M == 128 && Step == 64);
 #pragma unroll
-        for (uint32_t m = 0; m < M; m += 16) {
-            LoadData(a2[m * depth], a[source * M + m * 16],
-                     LoadData2DParams{0, (uint8_t)(depth / 16), M / 16, 0, 0, false, 0});
+            for (uint32_t j = 0; j < Step; j += 16)
+                LoadData(a2[j * 16], a[(source + j) * M],
+                         LoadData2DParams{0, M / 16, 1, 0, Step / 16 - 1, false, 0});
+        } else {
+#pragma unroll
+            for (uint32_t m = 0; m < M; m += 16)
+                LoadData(a2[m * depth], a[source * M + m * 16],
+                         LoadData2DParams{0, (uint8_t)(depth / 16), M / 16, 0, 0, false, 0});
         }
         LoadData(b2, w[source * columns],
                  LoadData2DParams{0, (uint8_t)(depth * columns / 256), 1, 0, 0, false, 0});
@@ -105,7 +115,8 @@ __aicore__ inline void product(TQue<QuePosition::A2, 1>& qa2, TQue<QuePosition::
     }
 }
 
-template <uint32_t M, bool heads, bool tiled = false, class Narrow = BF> class Producer {
+template <uint32_t M, bool heads, bool tiled = false, class Narrow = BF, bool Columns = false>
+class Producer {
     TPipe pipe;
     TQue<QuePosition::A1, 1> qa1;
     TQue<QuePosition::B1, 1> qb1;
@@ -153,7 +164,9 @@ template <uint32_t M, bool heads, bool tiled = false, class Narrow = BF> class P
                 const uint32_t first = heads ? r * M : (r / blocks) * n + (r % blocks) * M;
                 const uint32_t left = heads ? batch * n - first : n - (r % blocks) * M;
                 const uint32_t take = left < M ? left : M;
-                auto c = qc.AllocTensor<float>();
+                LocalTensor<float> c;
+                if constexpr (!Columns)
+                    c = qc.AllocTensor<float>();
                 for (uint32_t off = 0; off < k; off += stage) {
                     const uint32_t depth = k - off < stage ? k - off : stage;
                     auto a1 = qa1.AllocTensor<Narrow>();
@@ -161,7 +174,12 @@ template <uint32_t M, bool heads, bool tiled = false, class Narrow = BF> class P
                              Nd2NzParams{1, (uint16_t)take, (uint16_t)depth, 0, (uint16_t)k, M, 1, 0});
                     qa1.EnQue(a1);
                     auto a = qa1.DeQue<Narrow>();
-                    product<M, N, S>(qa2, qb2, a, w[off * N], c, depth, off == 0);
+                    // Load the next rows while Fixpipe owns the previous accumulator.
+                    if constexpr (Columns) {
+                        if (!off)
+                            c = qc.AllocTensor<float>();
+                    }
+                    product<M, N, S, Columns>(qa2, qb2, a, w[off * N], c, depth, off == 0);
                     qa1.FreeTensor(a);
                     if constexpr (!tiled)
                         break;
@@ -393,12 +411,15 @@ template <uint32_t Dim, class T0 = bfloat16_t> class Gate {
 
 extern "C" __global__ __aicore__ void ff_project_gate(GM_ADDR x, GM_ADDR w, GM_ADDR t, GM_ADDR y,
                                                       uint32_t n, uint32_t k, uint32_t h, uint32_t p,
-                                                      uint32_t grid, uint32_t gap) {
+                                                      uint32_t grid, uint32_t gap, uint32_t columns) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     const uint32_t strip = k > 256 && k < 512 && n > 704 ? 64 : 0;
 #ifdef SPLIT_CORE_CUBE
-    ffproj::Producer<128, false> op;
-    op.run(x, w, t, n, n, k, 2 * h / ffproj::D, grid, strip);
+    if (columns && k >= 320)
+        ffproj::Producer<128, false, false, ffproj::BF, true>().run(x, w, t, n, n, k, 2 * h / ffproj::D,
+                                                                    grid, strip);
+    else
+        ffproj::Producer<128, false>().run(x, w, t, n, n, k, 2 * h / ffproj::D, grid, strip);
 #elif defined(SPLIT_CORE_VEC)
     ffproj::Consumer<false> op;
     op.run(t, y, n, n, p, 2 * h / ffproj::D, grid, strip, gap);
@@ -407,19 +428,22 @@ extern "C" __global__ __aicore__ void ff_project_gate(GM_ADDR x, GM_ADDR w, GM_A
 namespace ffproj {
 template <class Narrow>
 __aicore__ inline void swiglu(GM_ADDR x, GM_ADDR w, GM_ADDR t, GM_ADDR y, uint32_t n, uint32_t k,
-                              uint32_t h, uint32_t rounded, uint32_t grid) {
+                              uint32_t h, uint32_t mode, uint32_t grid) {
     const uint32_t strip = k == 512 || (k > 256 && n >= 98304) ? 24 : 0;
 #ifdef SPLIT_CORE_CUBE
     if (k > 512) {
         ffproj::Producer<128, false, true, Narrow> op;
         op.run(x, w, t, 1, n, k, h / ffproj::D, grid, strip);
+    } else if ((mode & 4) && k >= 320 && n >= 32768) {
+        ffproj::Producer<128, false, false, Narrow, true>().run(x, w, t, 1, n, k, h / ffproj::D, grid,
+                                                                strip);
     } else {
         ffproj::Producer<128, false, false, Narrow> op;
         op.run(x, w, t, 1, n, k, h / ffproj::D, grid, strip);
     }
 #elif defined(SPLIT_CORE_VEC)
     ffproj::Consumer<true, Narrow> op;
-    op.run(t, y, 1, n, 0, h / ffproj::D, grid, strip, 0, rounded);
+    op.run(t, y, 1, n, 0, h / ffproj::D, grid, strip, 0, mode & 1);
 #endif
 }
 } // namespace ffproj
@@ -428,9 +452,9 @@ extern "C" __global__ __aicore__ void ff_project_swiglu(GM_ADDR x, GM_ADDR w, GM
                                                         uint32_t grid) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     if (mode & 2)
-        ffproj::swiglu<half>(x, w, t, y, n, k, h, mode & 1, grid);
+        ffproj::swiglu<half>(x, w, t, y, n, k, h, mode, grid);
     else
-        ffproj::swiglu<bfloat16_t>(x, w, t, y, n, k, h, mode & 1, grid);
+        ffproj::swiglu<bfloat16_t>(x, w, t, y, n, k, h, mode, grid);
 }
 extern "C" __global__ __aicore__ void ff_project_heads(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t b,
                                                        uint32_t n, uint32_t k, uint32_t h, uint32_t grid,
@@ -441,7 +465,11 @@ extern "C" __global__ __aicore__ void ff_project_heads(GM_ADDR x, GM_ADDR w, GM_
     // short spans together so multiple groups share the same rows in L2.
     const uint32_t value_fp16 = mode & 1;
     const uint32_t strip = (mode & 2) && k == 320 && h == 320 && b * n >= 262144 ? 48 : 0;
-    if (k <= 256 || (k == 320 && n < 512) || strip) {
+    if ((mode & 4) && k >= 320 && b * n >= 65536) {
+        uint32_t group = (mode & 2) && k == 320 && h == 320 ? 32 : 0;
+        ffproj::Producer<128, true, false, ffproj::BF, true>().run(x, w, y, b, n, k, 4 * h / ffproj::N,
+                                                                   grid, group, value_fp16);
+    } else if (k <= 256 || (k == 320 && n < 512) || strip) {
         ffproj::Producer<64, true> op;
         op.run(x, w, y, b, n, k, 4 * h / ffproj::N, grid, strip, value_fp16);
     } else {
@@ -471,9 +499,10 @@ extern "C" __global__ __aicore__ void ff_gate_heads(GM_ADDR x, GM_ADDR w, GM_ADD
 #endif
 }
 extern "C" void ff_project_gate_launch(void* stream, void* x, void* w, void* t, void* y, uint32_t n,
-                                       uint32_t k, uint32_t h, uint32_t p, uint32_t grid, uint32_t gap) {
+                                       uint32_t k, uint32_t h, uint32_t p, uint32_t grid, uint32_t gap,
+                                       uint32_t columns) {
     ff_project_gate<<<grid, nullptr, stream>>>((uint8_t*)x, (uint8_t*)w, (uint8_t*)t, (uint8_t*)y, n, k,
-                                               h, p, grid, gap);
+                                               h, p, grid, gap, columns);
 }
 extern "C" void ff_project_swiglu_launch(void* stream, void* x, void* w, void* t, void* y, uint32_t n,
                                          uint32_t k, uint32_t h, uint32_t mode, uint32_t grid) {

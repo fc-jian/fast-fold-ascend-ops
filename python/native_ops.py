@@ -8,7 +8,11 @@ from ff_abi import load_library
 
 
 class Kernels:
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, column_loads=True, shared_scratch=True):
+        if type(column_loads) is not bool or type(shared_scratch) is not bool:
+            raise ValueError("Expected Boolean tile options")
+        self.column_loads = column_loads
+        self.shared_scratch = shared_scratch
         if "Ascend910_93" not in torch.npu.get_device_name():
             raise RuntimeError("Kernels require Ascend 910_93")
         self.lib = load_library(path)
@@ -433,6 +437,7 @@ class Kernels:
             p,
             self.cube_grid,
             gap,
+            int(self.column_loads),
         )
         a, b = y[:, :, : p * p].view(2, h, p, p).unbind(0)
         return a, b
@@ -507,7 +512,9 @@ class Kernels:
             n,
             k,
             h,
-            int(bool(round_silu)) | 2 * int(x.dtype == torch.float16),
+            int(bool(round_silu))
+            | 2 * int(x.dtype == torch.float16)
+            | 4 * int(self.column_loads),
             self.cube_grid,
         )
         return y
@@ -750,26 +757,51 @@ class Kernels:
             k,
             total // 4,
             self.cube_grid,
-            int(value_fp16) | (int(grouped) << 1),
+            int(value_fp16) | (int(grouped) << 1) | 4 * int(self.column_loads),
         )
         q, k, v, g = y.unbind(0)
         return q, k, v.view(torch.float16) if value_fp16 else v, g
 
-    def bias_attention(
-        self, q, k, v, bias, *, layout="BNSD", scale=None, stages=None, tiled=True
-    ):
-        """Attention with a shared additive bias and complete softmax rows.
+    @staticmethod
+    def _attention_tiles(bias, length, heads, d, scale, stages, tiled):
+        n = bias.shape[-1]
+        if scale is None:
+            scale = d**-0.5
+        if (
+            d not in (32, 48)
+            or heads * d > 65535
+            or not 256 <= n <= 1024
+            or n % 64
+            or not n - 128 <= length <= n
+            or bias.shape != (1, heads, n, n)
+            or not isinstance(scale, (float, int))
+            or not 0 < scale <= 65504
+        ):
+            raise ValueError(
+                "Expected D=32/48 and bias [1,H,P,P], 256 <= P <= 1024, aligned to 64"
+            )
+        if type(tiled) is not bool:
+            raise ValueError("tiled must be a bool")
+        medium = tiled and 512 < n <= 640 and length <= n // 48 * 48
+        rows = 64 if n <= 512 else 48 if medium else 32
+        if stages is None:
+            stages = (
+                3
+                if n == 256
+                else 5
+                if (384 < n <= 512 or (n >= 896 and d == 32))
+                else 4
+            )
+        if type(stages) is not int or not 3 <= stages <= 5 or (stages + 1) * rows > n:
+            raise ValueError("Need 3–5 stages and space for one extra query tile")
+        return n, rows, scale, stages
 
-        Bias determines the padded size and must mask every extra key.
-        Use finite logits, including the bias of discarded queries.
-        With tiled=True the kernel chooses a query tile and independent
-        accumulators according to the padded key and head dimensions.
-        """
+    @staticmethod
+    def _check_attention(q, k, v, bias):
         if (
             q.ndim != 4
             or q.shape != k.shape
             or q.shape != v.shape
-            or layout not in ("BNSD", "BSND")
             or q.dtype not in (torch.bfloat16, torch.float16)
             or q.dtype != k.dtype
             or q.device.type != "npu"
@@ -788,45 +820,129 @@ class Kernels:
             raise ValueError(
                 "Expected aligned Q/K, FP16 V and dense FP16 bias on one NPU"
             )
+
+    def self_attention(self, x, weight, bias, *, scale=None, stages=None):
+        """Project BF16 [B,S,K] with [H,4,32,K] weights in Q,K,V,gate order.
+
+        Return separate [B,H,S,32] attention and gate. The [1,H,P,P]
+        additive FP16 bias must mask every extra key and stay finite.
+        """
+        self._bf16(x, weight)
+        if (
+            x.ndim != 3
+            or weight.ndim != 4
+            or bias.ndim != 4
+            or bias.dtype != torch.float16
+            or bias.device != x.device
+            or not bias.is_contiguous()
+            or any(a.data_ptr() % 32 for a in (x, weight, bias))
+            or not 0 < bias.numel() < 2**32
+        ):
+            raise ValueError(
+                "Expected aligned X, packed weights and a shared FP16 bias"
+            )
+        b, length, k = x.shape
+        h = weight.shape[0]
+        n, rows, scale, stages = self._attention_tiles(
+            bias, length, h, 32, scale, stages, True
+        )
+        # L1 holds five P*32 panels, one tile of probabilities, 128*K
+        # coefficients and two feature tiles. Keep these bounds in sync
+        # with the tile dispatch in ff_self_attention.
+        if (
+            weight.shape != (h, 4, 32, k)
+            or n not in (512, 768, 1024)
+            or k % 64
+            or not 64 <= k <= (320 if n == 1024 else 512)
+            or b * h * length * 32 >= 2**32
+        ):
+            raise ValueError(
+                "Expected [H,4,32,K], P=512/768/1024 and a supported width"
+            )
+        tmp = bias.new_empty(self.cube_grid, stages * rows * n + 256)
+        y = x.new_empty(b, h, length, 32)
+        gate = torch.empty_like(y)
+        self.lib.ff_self_attention_launch(
+            torch.npu.current_stream().npu_stream,
+            x.data_ptr(),
+            weight.data_ptr(),
+            bias.data_ptr(),
+            tmp.data_ptr(),
+            y.data_ptr(),
+            gate.data_ptr(),
+            b,
+            h,
+            n,
+            self.cube_grid,
+            scale,
+            length,
+            k,
+            stages,
+        )
+        return y, gate
+
+    def gated_attention(self, q, k, v, bias, gate, *, scale=None, stages=None):
+        """Attention and a rounded sigmoid gate. Read BNSD, emit BSND."""
+        self._check_attention(q, k, v, bias)
+        b, h, length, d = q.shape
+        n, rows, scale, stages = self._attention_tiles(
+            bias, length, h, d, scale, stages, True
+        )
+        if (
+            d != 48
+            or n % 128
+            or gate.shape != q.shape
+            or gate.dtype != q.dtype
+            or gate.device != q.device
+            or not gate.is_contiguous()
+            or gate.data_ptr() % 32
+        ):
+            raise ValueError("Expected D=48, P aligned to 128 and a matching BNSD gate")
+        tmp = v.new_empty(self.cube_grid, stages * rows * n + 256 + 8 * rows * d)
+        y = q.new_empty(b, length, h, d)
+        mode = 16 | (int(q.dtype == torch.float16) << 1) | ((stages - 3) << 2)
+        self.lib.ff_gated_attention_launch(
+            torch.npu.current_stream().npu_stream,
+            q.data_ptr(),
+            k.data_ptr(),
+            v.data_ptr(),
+            bias.data_ptr(),
+            gate.data_ptr(),
+            tmp.data_ptr(),
+            y.data_ptr(),
+            b,
+            h,
+            n,
+            self.cube_grid,
+            scale,
+            length,
+            mode,
+        )
+        return y
+
+    def bias_attention(
+        self, q, k, v, bias, *, layout="BNSD", scale=None, stages=None, tiled=True
+    ):
+        """Attention with a shared additive bias and complete softmax rows.
+
+        Bias determines the padded size and must mask every extra key.
+        Use finite logits, including the bias of discarded queries.
+        With tiled=True the kernel chooses a query tile and independent
+        accumulators according to the padded key and head dimensions.
+        """
+        if layout not in ("BNSD", "BSND"):
+            raise ValueError("Use BNSD or BSND layout")
+        self._check_attention(q, k, v, bias)
         b, h, length, d = (
             q.shape
             if layout == "BNSD"
             else (q.shape[0], q.shape[2], q.shape[1], q.shape[3])
         )
-        n = bias.shape[-1]
-        if scale is None:
-            scale = d**-0.5
-        if (
-            d not in (32, 48)
-            or h * d > 65535
-            or not 256 <= n <= 1024
-            or n % 64
-            or not n - 128 <= length <= n
-            or bias.shape != (1, h, n, n)
-            or not isinstance(scale, (float, int))
-            or not 0 < scale <= 65504
-        ):
-            raise ValueError(
-                "Expected D=32/48 and bias [1,H,P,P], 256 <= P <= 1024, aligned to 64"
-            )
-        if type(tiled) is not bool:
-            raise ValueError("tiled must be a bool")
-        # Keep the final query tile inside the padded rows of the bias.
-        medium = tiled and 512 < n <= 640 and length <= n // 48 * 48
-        rows = 64 if n <= 512 else 48 if medium else 32
-        # Reserve at least one more query tile than the pipeline depth.
-        # Larger tiles require more overlap on an otherwise idle Cube.
-        if stages is None:
-            stages = (
-                3
-                if n == 256
-                else 5
-                if (384 < n <= 512 or (n >= 896 and d == 32))
-                else 4
-            )
-        if type(stages) is not int or not 3 <= stages <= 5 or (stages + 1) * rows > n:
-            raise ValueError("Need 3–5 stages and space for one extra query tile")
-        tmp = v.new_empty(2, self.cube_grid, stages * rows * n + 256)
+        n, rows, scale, stages = self._attention_tiles(
+            bias, length, h, d, scale, stages, tiled
+        )
+        buffers = 1 if self.shared_scratch else 2
+        tmp = v.new_empty(buffers, self.cube_grid, stages * rows * n + 256)
         y = torch.empty_like(q)
         mode = (
             int(layout == "BSND")
@@ -841,7 +957,7 @@ class Kernels:
             v.data_ptr(),
             bias.data_ptr(),
             tmp[0].data_ptr(),
-            tmp[1].data_ptr(),
+            tmp[-1].data_ptr(),
             y.data_ptr(),
             b,
             h,
@@ -854,18 +970,9 @@ class Kernels:
         )
         return y
 
-    def gate_project_add(
-        self,
-        a,
-        g,
-        weight,
-        residual,
-        *,
-        round_sigmoid=False,
-        transpose=False,
-        band_rows=0,
+    def _gate_projection(
+        self, a, g, weight, residual, round_sigmoid, transpose, band_rows
     ):
-        """Gate [B,H,P,32], crop to S, project into C, add [B,S,C] and optionally swap B,S."""
         self._bf16(a, g, weight, residual)
         if (
             a.ndim != 4
@@ -896,14 +1003,31 @@ class Kernels:
             raise ValueError(
                 "Expected even H <= 16, S <= P <= 4096 and C a multiple of 64 up to 512"
             )
-        y = a.new_empty((s, b, c) if transpose else (b, s, c))
-        # Input and output strips cannot alias. The lanes use a head-major
-        # input layout and a token-major output layout.
-        ring = a.new_empty((self.cube_grid, 3, 64, k + c))
         self._check_order(k, band_rows)
         if c == 320 and k <= 320 and band_rows % 48:
             raise ValueError("This projection also requires band_rows divisible by 48")
         mode = int(round_sigmoid) + 2 * int(transpose)
+        return b, s, p, k, c, mode
+
+    def gate_project_add(
+        self,
+        a,
+        g,
+        weight,
+        residual,
+        *,
+        round_sigmoid=False,
+        transpose=False,
+        band_rows=0,
+    ):
+        """Gate [B,H,P,32], crop to S, project into C, add [B,S,C] and optionally swap B,S."""
+        b, s, p, k, c, mode = self._gate_projection(
+            a, g, weight, residual, round_sigmoid, transpose, band_rows
+        )
+        y = a.new_empty((s, b, c) if transpose else (b, s, c))
+        # Input and output strips cannot alias. The lanes use a head-major
+        # input layout and a token-major output layout.
+        ring = a.new_empty((self.cube_grid, 3, 64, k + c))
         self.lib.ff_gate_project_add_launch(
             torch.npu.current_stream().npu_stream,
             a.data_ptr(),
@@ -922,6 +1046,78 @@ class Kernels:
             band_rows,
         )
         return y
+
+    def gate_project_norm(
+        self,
+        a,
+        g,
+        weight,
+        residual,
+        gamma,
+        beta,
+        eps=1e-5,
+        *,
+        projection=None,
+        round_sigmoid=False,
+        transpose=False,
+        band_rows=0,
+    ):
+        """Like gate_project_add with a second, normalized BF16 result.
+
+        Use an optional [16,K] weight for a third, narrow projection.
+        All outputs share the row order selected by transpose.
+        """
+        b, s, p, k, c, mode = self._gate_projection(
+            a, g, weight, residual, round_sigmoid, transpose, band_rows
+        )
+        params = (gamma, beta) if projection is None else (gamma, beta, projection)
+        self._bf16(a, *params)
+        if (
+            k != c
+            or k not in (256, 320, 512)
+            or gamma.shape != (k,)
+            or beta.shape != (k,)
+            or (projection is not None and projection.shape != (16, k))
+            or any(x.data_ptr() % 32 for x in params)
+            or not isinstance(eps, (float, int))
+            or not 0 < eps < 1
+        ):
+            raise ValueError(
+                "Expected K=C=256/320/512, two affine vectors and a positive epsilon below 1"
+            )
+        ring = a.new_empty(self.cube_grid, 3, 64, 2 * k)
+        y = a.new_empty((s, b, k) if transpose else (b, s, k))
+        z = torch.empty_like(y)
+        pw = py = None
+        if projection is not None:
+            narrow = y.new_empty(*y.shape[:-1], 16)
+            pw = projection.data_ptr()
+            py = narrow.data_ptr()
+            mode |= 4
+        self.lib.ff_gate_project_norm_launch(
+            torch.npu.current_stream().npu_stream,
+            a.data_ptr(),
+            g.data_ptr(),
+            weight.data_ptr(),
+            residual.data_ptr(),
+            ring.data_ptr(),
+            y.data_ptr(),
+            gamma.data_ptr(),
+            beta.data_ptr(),
+            z.data_ptr(),
+            pw,
+            py,
+            b,
+            s,
+            p,
+            k,
+            self.cube_grid,
+            mode,
+            band_rows,
+            eps,
+            1.0 / k,
+        )
+        return (y, z) if projection is None else (y, z, narrow)
 
     def gate_heads(self, a, g, valid, *, round_sigmoid=False):
         """Gate head-major tensors and write [B,valid,H,D] directly."""

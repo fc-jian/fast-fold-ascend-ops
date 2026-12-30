@@ -11,6 +11,7 @@ extern "C" uint32_t ff_abi_version() { return FF_ABI_VERSION; }
 #include "activation.h"
 #include "attention.cpp"
 #include "projection.cpp"
+#include "row_norm.h"
 #include "gate_project.cpp"
 #include "split.cpp"
 #include "project_add.cpp"
