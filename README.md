@@ -1,5 +1,7 @@
 # fast-fold-ascend-ops
 
+**v0.6.0** · Native ABI 23 · [Release notes](https://github.com/fc-jian/fast-fold-ascend-ops/releases/tag/v0.6.0)
+
 This library provides 32 Ascend C kernels for inference on Ascend 910_93. It exposes an asynchronous [C ABI](include/ff_ops.h) and [PyTorch bindings](python/native_ops.py). The kernels take tensors and dimensions. The library has no dependency on a particular model, checkpoint or container.
 
 | Operation | Entry points |
